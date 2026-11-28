@@ -52,7 +52,7 @@ import androidx.annotation.NonNull;
 
 public class TdLibModule extends ReactContextBaseJavaModule {
     private static final String TAG = "TdLibModule";
-    private Client client;
+    private volatile Client client;
     private final Gson gson = TdLibJson.GSON;
 
     // TDLib lets only one client open a database directory. A JS reload creates
@@ -79,14 +79,19 @@ public class TdLibModule extends ReactContextBaseJavaModule {
     @Override
     public void invalidate() {
         invalidated = true;
+        // Publish the latch before reading the client: onClientClosed() clears
+        // the client before it reads the latch, so whichever runs second sees
+        // the other's write and the latch is always released.
+        CountDownLatch latch = new CountDownLatch(1);
+        closeLatch = latch;
+        synchronized (CLOSING_LOCK) {
+            closingClient = latch;
+        }
         Client c = client;
         if (c != null) {
-            CountDownLatch latch = new CountDownLatch(1);
-            closeLatch = latch;
-            synchronized (CLOSING_LOCK) {
-                closingClient = latch;
-            }
             c.send(new TdApi.Close(), ignored -> {});
+        } else {
+            latch.countDown();
         }
         super.invalidate();
     }
@@ -117,8 +122,8 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
         try {
             if (!latch.await(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                // Give up on this client so later starts do not wait for it again.
                 Log.w(TAG, "The previous TDLib client did not close in " + CLOSE_TIMEOUT_SECONDS + " s");
-                return;
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

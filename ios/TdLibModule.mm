@@ -58,30 +58,41 @@ RCT_EXPORT_MODULE();
 }
 
 - (void)dealloc {
-    [self stopReceiveLoop];
-    [_clientLock lock];
-    void *c = _client;
-    _client = NULL;
-    [_clientLock unlock];
-    if (c) {
-        td_json_client_destroy(c);
-    }
+    [self destroyClient];
 }
 
 + (BOOL)requiresMainQueueSetup {
     return NO;
 }
 
+// The only place that tears the client down. Detaching it, stopping the
+// receive loop and taking the closing-group flag happen under _clientLock, the
+// same lock -invalidate holds, so -invalidate never sends to a destroyed
+// client and every dispatch_group_enter gets exactly one leave.
+- (void)destroyClient {
+    [_clientLock lock];
+    void *c = _client;
+    _client = NULL;
+    _receiveLoopRunning = NO;
+    BOOL leaveGroup = _closingOnInvalidate;
+    _closingOnInvalidate = NO;
+    [_clientLock unlock];
+    if (c) {
+        td_json_client_destroy(c);
+    }
+    if (leaveGroup) {
+        dispatch_group_leave(TdLibClosingClients());
+    }
+}
+
 - (void)invalidate {
     _invalidated = YES;
     [_clientLock lock];
     void *c = _client;
-    BOOL loopRunning = _receiveLoopRunning;
-    [_clientLock unlock];
     if (c != NULL) {
-        if (loopRunning) {
-            // The receive loop destroys the client and leaves the group once
-            // TDLib reports authorizationStateClosed.
+        if (_receiveLoopRunning) {
+            // The receive loop calls -destroyClient once TDLib reports
+            // authorizationStateClosed (or a pending destroy completes).
             _closingOnInvalidate = YES;
             dispatch_group_enter(TdLibClosingClients());
         }
@@ -89,6 +100,7 @@ RCT_EXPORT_MODULE();
         // client, so it is only asked to close.
         td_json_client_send(c, "{\"@type\":\"close\"}");
     }
+    [_clientLock unlock];
     [super invalidate];
 }
 
@@ -184,20 +196,9 @@ RCT_EXPORT_MODULE();
                 NSDictionary *authState = responseDict[@"authorization_state"];
                 NSString *innerType = authState[@"@type"];
                 if ([innerType isEqualToString:@"authorizationStateClosed"]) {
-                    self->_receiveLoopRunning = NO;
-                    [self->_clientLock lock];
-                    void *toDestroy = self->_client;
-                    self->_client = NULL;
-                    [self->_clientLock unlock];
+                    [self destroyClient];
                     [self rejectAllPending:@"CLIENT_CLOSED"
                                    message:@"TDLib client was closed"];
-                    if (toDestroy) {
-                        td_json_client_destroy(toDestroy);
-                    }
-                    if (self->_closingOnInvalidate) {
-                        self->_closingOnInvalidate = NO;
-                        dispatch_group_leave(TdLibClosingClients());
-                    }
                     break;
                 }
             }
@@ -617,15 +618,8 @@ RCT_EXPORT_METHOD(logout:(RCTPromiseResolveBlock)resolve
 RCT_EXPORT_METHOD(destroy:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject) {
     [self sendTdLibRequest:@{@"@type": @"destroy"} resolve:^(id result) {
-        [self stopReceiveLoop];
-        [self->_clientLock lock];
-        void *c = self->_client;
-        self->_client = NULL;
-        [self->_clientLock unlock];
+        [self destroyClient];
         [self rejectAllPending:@"CLIENT_DESTROYED" message:@"TDLib client was destroyed"];
-        if (c) {
-            td_json_client_destroy(c);
-        }
         resolve(@"TDLib destroyed");
     } reject:reject];
 }
