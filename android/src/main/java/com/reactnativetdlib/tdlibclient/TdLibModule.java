@@ -55,6 +55,16 @@ public class TdLibModule extends ReactContextBaseJavaModule {
     private Client client;
     private final Gson gson = TdLibJson.GSON;
 
+    // TDLib lets only one client open a database directory. A JS reload creates
+    // a new module instance while the old instance's client still holds
+    // td.binlog, so the old instance closes its client in invalidate() and the
+    // new one waits for that before it creates a client of its own.
+    private static final long CLOSE_TIMEOUT_SECONDS = 10;
+    private static final Object CLOSING_LOCK = new Object();
+    private static CountDownLatch closingClient;
+    private volatile boolean invalidated;
+    private volatile CountDownLatch closeLatch;
+
     private final ReactApplicationContext reactContext;
     public TdLibModule(ReactApplicationContext context) {
         super(context);
@@ -66,16 +76,75 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         return "TdLibModule";
     }
 
+    @Override
+    public void invalidate() {
+        invalidated = true;
+        Client c = client;
+        if (c != null) {
+            CountDownLatch latch = new CountDownLatch(1);
+            closeLatch = latch;
+            synchronized (CLOSING_LOCK) {
+                closingClient = latch;
+            }
+            c.send(new TdApi.Close(), ignored -> {});
+        }
+        super.invalidate();
+    }
+
+    private static boolean isClosedUpdate(TdApi.Object object) {
+        return object instanceof TdApi.UpdateAuthorizationState
+            && ((TdApi.UpdateAuthorizationState) object).authorizationState
+                instanceof TdApi.AuthorizationStateClosed;
+    }
+
+    // Called once TDLib reports authorizationStateClosed: the database is free.
+    private void onClientClosed() {
+        client = null;
+        CountDownLatch latch = closeLatch;
+        if (latch != null) {
+            latch.countDown();
+        }
+    }
+
+    // Wait until a client closed by a previous module instance releases the database.
+    private static void awaitPreviousClientClosed() {
+        CountDownLatch latch;
+        synchronized (CLOSING_LOCK) {
+            latch = closingClient;
+        }
+        if (latch == null) {
+            return;
+        }
+        try {
+            if (!latch.await(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                Log.w(TAG, "The previous TDLib client did not close in " + CLOSE_TIMEOUT_SECONDS + " s");
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        synchronized (CLOSING_LOCK) {
+            if (closingClient == latch) {
+                closingClient = null;
+            }
+        }
+    }
+
     // ==================== Base API ====================
     @ReactMethod
     public void td_json_client_create(Promise promise) {
         try {
             if (client == null) {
+                awaitPreviousClientClosed();
                 client = Client.create(
                         new Client.ResultHandler() {
                             @Override
                             public void onResult(TdApi.Object object) {
                                 Log.d(TAG, "Global Update: " + gson.toJson(object));
+                                if (isClosedUpdate(object)) {
+                                    onClientClosed();
+                                }
                             }
                         },
                         null,
@@ -202,34 +271,34 @@ public class TdLibModule extends ReactContextBaseJavaModule {
                 return;
             }
 
+            awaitPreviousClientClosed();
             client = Client.create(
                 new Client.ResultHandler() {
                     @Override
                     public void onResult(TdApi.Object object) {
-                        WritableMap map = Arguments.createMap();
-                        String json = gson.toJson(object);
+                        // After invalidate() the JS runtime this instance served is gone.
+                        if (!invalidated) {
+                            WritableMap map = Arguments.createMap();
+                            String json = gson.toJson(object);
 
-                        // Match iOS: TDLib-style camelCase type and raw=direct TDLib JSON
-                        String simple = object.getClass().getSimpleName();
-                        String type = simple.isEmpty()
-                            ? simple
-                            : Character.toLowerCase(simple.charAt(0)) + simple.substring(1);
+                            // Match iOS: TDLib-style camelCase type and raw=direct TDLib JSON
+                            String simple = object.getClass().getSimpleName();
+                            String type = simple.isEmpty()
+                                ? simple
+                                : Character.toLowerCase(simple.charAt(0)) + simple.substring(1);
 
-                        map.putString("type", type);
-                        map.putString("raw", json);
+                            map.putString("type", type);
+                            map.putString("raw", json);
 
-                        getReactApplicationContext()
-                            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-                            .emit("tdlib-update", map);
+                            getReactApplicationContext()
+                                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                                .emit("tdlib-update", map);
+                        }
 
                         // Tear down the client after TDLib fully closes so the next
-                        // startTdLib creates a fresh one (logout/destroy path).
-                        if (object instanceof TdApi.UpdateAuthorizationState) {
-                            TdApi.AuthorizationState st =
-                                ((TdApi.UpdateAuthorizationState) object).authorizationState;
-                            if (st instanceof TdApi.AuthorizationStateClosed) {
-                                client = null;
-                            }
+                        // startTdLib creates a fresh one (logout, destroy, reload).
+                        if (isClosedUpdate(object)) {
+                            onClientClosed();
                         }
 
                         if (object instanceof TdApi.UpdateMessageInteractionInfo) {

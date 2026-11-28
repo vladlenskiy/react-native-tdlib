@@ -6,11 +6,35 @@
 // Request timeout — reject promises that don't get a TDLib response.
 static const NSTimeInterval kTdLibRequestTimeoutSeconds = 60.0;
 
+// TDLib lets only one client open a database directory. A JS reload creates a
+// new module instance while the old instance's client still holds td.binlog,
+// so the old instance closes its client in -invalidate and the new one waits
+// for that before it creates a client of its own.
+static const int64_t kTdLibCloseTimeoutSeconds = 10;
+
+static dispatch_group_t TdLibClosingClients(void) {
+    static dispatch_group_t group;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        group = dispatch_group_create();
+    });
+    return group;
+}
+
+static void TdLibAwaitPreviousClientClosed(void) {
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, kTdLibCloseTimeoutSeconds * NSEC_PER_SEC);
+    if (dispatch_group_wait(TdLibClosingClients(), deadline) != 0) {
+        RCTLogWarn(@"The previous TDLib client did not close in %lld s", kTdLibCloseTimeoutSeconds);
+    }
+}
+
 @implementation TdLibModule {
     void *_client;
     NSLock *_clientLock;
     BOOL _hasListeners;
     BOOL _receiveLoopRunning;
+    BOOL _invalidated;
+    BOOL _closingOnInvalidate;
     NSMutableDictionary<NSString *, RCTPromiseResolveBlock> *_pendingResolvers;
     NSMutableDictionary<NSString *, RCTPromiseRejectBlock> *_pendingRejectors;
     NSMutableDictionary<NSString *, NSDate *> *_pendingDeadlines;
@@ -46,6 +70,26 @@ RCT_EXPORT_MODULE();
 
 + (BOOL)requiresMainQueueSetup {
     return NO;
+}
+
+- (void)invalidate {
+    _invalidated = YES;
+    [_clientLock lock];
+    void *c = _client;
+    BOOL loopRunning = _receiveLoopRunning;
+    [_clientLock unlock];
+    if (c != NULL) {
+        if (loopRunning) {
+            // The receive loop destroys the client and leaves the group once
+            // TDLib reports authorizationStateClosed.
+            _closingOnInvalidate = YES;
+            dispatch_group_enter(TdLibClosingClients());
+        }
+        // Without the loop (low-level API) the caller may still be reading this
+        // client, so it is only asked to close.
+        td_json_client_send(c, "{\"@type\":\"close\"}");
+    }
+    [super invalidate];
 }
 
 // ==================== Event Emitter ====================
@@ -125,7 +169,8 @@ RCT_EXPORT_MODULE();
             // Emit update events — always try; RCTEventEmitter drops if nobody
             // is subscribed yet, but checking _hasListeners from a bg thread
             // has a race window where we'd drop a legitimately-observed event.
-            if ([type hasPrefix:@"update"]) {
+            // After -invalidate the JS runtime this instance served is gone.
+            if ([type hasPrefix:@"update"] && !self->_invalidated) {
                 NSDictionary *event = @{
                     @"type": type,
                     @"raw": responseString
@@ -148,6 +193,10 @@ RCT_EXPORT_MODULE();
                                    message:@"TDLib client was closed"];
                     if (toDestroy) {
                         td_json_client_destroy(toDestroy);
+                    }
+                    if (self->_closingOnInvalidate) {
+                        self->_closingOnInvalidate = NO;
+                        dispatch_group_leave(TdLibClosingClients());
                     }
                     break;
                 }
@@ -265,6 +314,7 @@ RCT_EXPORT_MODULE();
 
 RCT_EXPORT_METHOD(td_json_client_create:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject) {
     @try {
+        TdLibAwaitPreviousClientClosed();
         [_clientLock lock];
         if (_client == NULL) {
             _client = td_json_client_create();
@@ -429,6 +479,7 @@ RCT_EXPORT_METHOD(startTdLib:(NSDictionary *)parameters
                   resolve:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject) {
     @try {
+        TdLibAwaitPreviousClientClosed();
         [_clientLock lock];
         if (_client != NULL) {
             [_clientLock unlock];
