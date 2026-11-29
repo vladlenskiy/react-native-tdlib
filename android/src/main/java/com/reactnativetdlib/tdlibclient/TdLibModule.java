@@ -37,7 +37,9 @@ import com.facebook.react.modules.core.DeviceEventManagerModule;
 
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,8 +54,23 @@ import androidx.annotation.NonNull;
 
 public class TdLibModule extends ReactContextBaseJavaModule {
     private static final String TAG = "TdLibModule";
-    private Client client;
     private final Gson gson = TdLibJson.GSON;
+
+    // ==================== Client lifecycle ====================
+    // TDLib lets only one client open a database directory. A JS reload creates
+    // a new module instance while the old instance's client still holds
+    // td.binlog. The old instance detaches its client and asks it to close in
+    // invalidate(); destroy() detaches its client the same way. A detached
+    // client stays in CLOSING until TDLib reports authorizationStateClosed, and
+    // new clients are created only once CLOSING is empty (or its wait times out).
+    private static final long CLOSE_TIMEOUT_SECONDS = 10;
+    private static final Set<CountDownLatch> CLOSING = new HashSet<>();
+    private static final ExecutorService CLOSE_WAITER = Executors.newSingleThreadExecutor();
+
+    private final Object clientLock = new Object();
+    private volatile Client client;          // written under clientLock
+    private CountDownLatch clientClosed;     // guarded by clientLock; released when `client` closes
+    private volatile boolean invalidated;    // written under clientLock
 
     private final ReactApplicationContext reactContext;
     public TdLibModule(ReactApplicationContext context) {
@@ -66,28 +83,139 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         return "TdLibModule";
     }
 
+    @Override
+    public void invalidate() {
+        Client detached;
+        synchronized (clientLock) {
+            invalidated = true;
+            detached = detachClient();
+        }
+        if (detached != null) {
+            detached.send(new TdApi.Close(), ignored -> {});
+        }
+        super.invalidate();
+    }
+
+    private static boolean isClosedUpdate(TdApi.Object object) {
+        return object instanceof TdApi.UpdateAuthorizationState
+            && ((TdApi.UpdateAuthorizationState) object).authorizationState
+                instanceof TdApi.AuthorizationStateClosed;
+    }
+
+    // Creates the module's client. Call with clientLock held, after checking
+    // `invalidated`. `updates` sees every update; this wrapper adds the close
+    // bookkeeping.
+    private void createClientLocked(Client.ResultHandler updates) {
+        final CountDownLatch closed = new CountDownLatch(1);
+        final Client[] self = new Client[1];
+        self[0] = Client.create(object -> {
+            updates.onResult(object);
+            if (isClosedUpdate(object)) {
+                synchronized (clientLock) {
+                    // A logout closes the current client; a detached one is already gone.
+                    if (client == self[0]) {
+                        client = null;
+                        clientClosed = null;
+                    }
+                }
+                closed.countDown();
+                synchronized (CLOSING) {
+                    CLOSING.remove(closed);
+                }
+            }
+        }, null, null);
+        client = self[0];
+        clientClosed = closed;
+    }
+
+    // Detaches the current client and registers it as closing. The caller
+    // makes it close (Close or Destroy). Returns null if there is no client.
+    private Client detachClient() {
+        synchronized (clientLock) {
+            Client c = client;
+            if (c == null) {
+                return null;
+            }
+            // Added under clientLock, so the close handler (which takes the
+            // lock first) can only remove it after this.
+            synchronized (CLOSING) {
+                CLOSING.add(clientClosed);
+            }
+            client = null;
+            clientClosed = null;
+            return c;
+        }
+    }
+
+    private static boolean hasClosingClients() {
+        synchronized (CLOSING) {
+            return !CLOSING.isEmpty();
+        }
+    }
+
+    private static void awaitClosingClients() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CLOSE_TIMEOUT_SECONDS);
+        List<CountDownLatch> pending;
+        synchronized (CLOSING) {
+            pending = new ArrayList<>(CLOSING);
+        }
+        for (CountDownLatch latch : pending) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0 || !latch.await(left, TimeUnit.NANOSECONDS)) {
+                Log.w(TAG, "A previous TDLib client did not close in " + CLOSE_TIMEOUT_SECONDS + " s");
+            }
+            // Forget it either way so later starts do not wait for it again.
+            synchronized (CLOSING) {
+                CLOSING.remove(latch);
+            }
+        }
+    }
+
+    // Runs `action` once no detached client holds the database. When there is
+    // something to wait for, the wait runs on CLOSE_WAITER so other native
+    // modules are not blocked.
+    private static void whenDatabaseFree(Promise promise, Runnable action) {
+        if (!hasClosingClients()) {
+            action.run();
+            return;
+        }
+        CLOSE_WAITER.execute(() -> {
+            try {
+                awaitClosingClients();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                promise.reject("TDLIB_WAIT_INTERRUPTED", "Interrupted while waiting for the previous TDLib client to close");
+                return;
+            }
+            action.run();
+        });
+    }
+
+    private static void rejectInvalidated(Promise promise) {
+        promise.reject("MODULE_INVALIDATED", "The React Native runtime that owns this module was reloaded or destroyed");
+    }
+
     // ==================== Base API ====================
     @ReactMethod
     public void td_json_client_create(Promise promise) {
-        try {
-            if (client == null) {
-                client = Client.create(
-                        new Client.ResultHandler() {
-                            @Override
-                            public void onResult(TdApi.Object object) {
-                                Log.d(TAG, "Global Update: " + gson.toJson(object));
-                            }
-                        },
-                        null,
-                        null
-                );
+        whenDatabaseFree(promise, () -> {
+            try {
+                synchronized (clientLock) {
+                    if (invalidated) {
+                        rejectInvalidated(promise);
+                        return;
+                    }
+                    if (client != null) {
+                        promise.resolve("TDLib client already exists");
+                        return;
+                    }
+                    createClientLocked(object -> Log.d(TAG, "Global Update: " + gson.toJson(object)));
+                }
                 promise.resolve("TDLib client created");
-            } else {
-                promise.resolve("TDLib client already exists");
+            } catch (Exception e) {
+                promise.reject("CREATE_CLIENT_ERROR", e.getMessage());
             }
-        } catch (Exception e) {
-            promise.reject("CREATE_CLIENT_ERROR", e.getMessage());
-        }
+        });
     }
 
     @ReactMethod
@@ -196,16 +324,29 @@ public class TdLibModule extends ReactContextBaseJavaModule {
 
     @ReactMethod
     public void startTdLib(ReadableMap parameters, Promise promise) {
-        try {
-            if (client != null) {
-                promise.resolve("TDLib already started");
-                return;
-            }
+        if (client != null) {
+            promise.resolve("TDLib already started");
+            return;
+        }
+        whenDatabaseFree(promise, () -> startTdLibNow(parameters, promise));
+    }
 
-            client = Client.create(
-                new Client.ResultHandler() {
-                    @Override
-                    public void onResult(TdApi.Object object) {
+    private void startTdLibNow(ReadableMap parameters, Promise promise) {
+        try {
+            synchronized (clientLock) {
+                if (invalidated) {
+                    rejectInvalidated(promise);
+                    return;
+                }
+                if (client != null) {
+                    promise.resolve("TDLib already started");
+                    return;
+                }
+                createClientLocked(object -> {
+                    // During a reload the runtime is torn down before invalidate()
+                    // runs, so check both.
+                    ReactApplicationContext context = getReactApplicationContext();
+                    if (!invalidated && context.hasActiveReactInstance()) {
                         WritableMap map = Arguments.createMap();
                         String json = gson.toJson(object);
 
@@ -218,37 +359,24 @@ public class TdLibModule extends ReactContextBaseJavaModule {
                         map.putString("type", type);
                         map.putString("raw", json);
 
-                        getReactApplicationContext()
+                        context
                             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
                             .emit("tdlib-update", map);
-
-                        // Tear down the client after TDLib fully closes so the next
-                        // startTdLib creates a fresh one (logout/destroy path).
-                        if (object instanceof TdApi.UpdateAuthorizationState) {
-                            TdApi.AuthorizationState st =
-                                ((TdApi.UpdateAuthorizationState) object).authorizationState;
-                            if (st instanceof TdApi.AuthorizationStateClosed) {
-                                client = null;
-                            }
-                        }
-
-                        if (object instanceof TdApi.UpdateMessageInteractionInfo) {
-                            TdApi.UpdateMessageInteractionInfo interaction =
-                                    (TdApi.UpdateMessageInteractionInfo) object;
-                            Log.d("TDLib", "Interaction update for msg " + interaction.messageId);
-                        }
-
-                        if (object instanceof TdApi.UpdateMessageReactions) {
-                            TdApi.UpdateMessageReactions reaction =
-                                    (TdApi.UpdateMessageReactions) object;
-                            Log.d("TDLib", "Reactions update for msg " + reaction.messageId);
-                        }
                     }
-                },
-                null,
-                null
-            );
 
+                    if (object instanceof TdApi.UpdateMessageInteractionInfo) {
+                        TdApi.UpdateMessageInteractionInfo interaction =
+                                (TdApi.UpdateMessageInteractionInfo) object;
+                        Log.d("TDLib", "Interaction update for msg " + interaction.messageId);
+                    }
+
+                    if (object instanceof TdApi.UpdateMessageReactions) {
+                        TdApi.UpdateMessageReactions reaction =
+                                (TdApi.UpdateMessageReactions) object;
+                        Log.d("TDLib", "Reactions update for msg " + reaction.messageId);
+                    }
+                });
+            }
 
             Client.execute(new TdApi.SetLogVerbosityLevel(5));
             setTdLibParameters(parameters, promise);
@@ -358,7 +486,12 @@ public class TdLibModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void logout(Promise promise) {
         try {
-            client.send(new TdApi.LogOut(), new Client.ResultHandler() {
+            Client c = client;
+            if (c == null) {
+                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+                return;
+            }
+            c.send(new TdApi.LogOut(), new Client.ResultHandler() {
                 @Override
                 public void onResult(TdApi.Object object) {
                     if (object instanceof TdApi.Ok) {
@@ -387,8 +520,9 @@ public void destroy(Promise promise) {
             @Override
             public void onResult(TdApi.Object object) {
                 if (object instanceof TdApi.Ok) {
-                    // TDLib accepted the request; mark local reference cleared
-                    client = null;
+                    // TDLib is closing the client: detach it so the next
+                    // startTdLib waits for authorizationStateClosed.
+                    detachClient();
                     promise.resolve("TDLib destroyed and local client reference cleared");
                 } else if (object instanceof TdApi.Error) {
                     TdApi.Error error = (TdApi.Error) object;
