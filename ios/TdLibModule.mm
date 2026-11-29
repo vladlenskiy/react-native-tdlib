@@ -42,6 +42,12 @@ static void TdLibAwaitClosingClients(void) {
     }
 }
 
+static BOOL TdLibIsClosedUpdate(NSDictionary *response) {
+    if (![response[@"@type"] isEqualToString:@"updateAuthorizationState"]) return NO;
+    NSDictionary *authState = response[@"authorization_state"];
+    return [authState[@"@type"] isEqualToString:@"authorizationStateClosed"];
+}
+
 @implementation TdLibModule {
     void *_client;
     NSLock *_clientLock;
@@ -230,15 +236,11 @@ RCT_EXPORT_MODULE();
 
             // If TDLib closed (after logOut/destroy), tear down the client so the
             // next startTdLib can create a fresh one.
-            if ([type isEqualToString:@"updateAuthorizationState"]) {
-                NSDictionary *authState = responseDict[@"authorization_state"];
-                NSString *innerType = authState[@"@type"];
-                if ([innerType isEqualToString:@"authorizationStateClosed"]) {
-                    [self destroyClient];
-                    [self rejectAllPending:@"CLIENT_CLOSED"
-                                   message:@"TDLib client was closed"];
-                    break;
-                }
+            if (TdLibIsClosedUpdate(responseDict)) {
+                [self destroyClient];
+                [self rejectAllPending:@"CLIENT_CLOSED"
+                               message:@"TDLib client was closed"];
+                break;
             }
         }
     });
@@ -509,6 +511,17 @@ RCT_EXPORT_METHOD(td_json_client_receive:(RCTPromiseResolveBlock)resolve rejecte
         const char *response = td_json_client_receive(inner, 10.0);
         NSString *responseString = response ? [NSString stringWithUTF8String:response] : nil;
         [self->_receiveLock unlock];
+        // This call may take authorizationStateClosed instead of the receive
+        // loop (e.g. one still in flight when the runtime reloads), so it has
+        // to tear the client down the same way the loop does.
+        if (responseString && [responseString containsString:@"authorizationStateClosed"]) {
+            NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:[responseString dataUsingEncoding:NSUTF8StringEncoding]
+                                                                 options:0
+                                                                   error:nil];
+            if ([dict isKindOfClass:[NSDictionary class]] && TdLibIsClosedUpdate(dict)) {
+                [self destroyClient];
+            }
+        }
         if (responseString) {
             resolve(responseString);
         } else {
