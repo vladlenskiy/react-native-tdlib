@@ -7,34 +7,51 @@
 static const NSTimeInterval kTdLibRequestTimeoutSeconds = 60.0;
 
 // TDLib lets only one client open a database directory. A JS reload creates a
-// new module instance while the old instance's client still holds td.binlog,
-// so the old instance closes its client in -invalidate and the new one waits
-// for that before it creates a client of its own.
+// new module instance while the old instance's client still holds td.binlog.
+// The old instance registers its client as closing and sends close in
+// -invalidate; the receive loop destroys it once TDLib reports
+// authorizationStateClosed. New clients are created only after every
+// registered client has closed (or its wait timed out).
 static const int64_t kTdLibCloseTimeoutSeconds = 10;
 
-static dispatch_group_t TdLibClosingClients(void) {
-    static dispatch_group_t group;
+// One dispatch group per closing client, entered once and left in -destroyClient.
+static NSMutableSet<dispatch_group_t> *TdLibClosingClients(void) {
+    static NSMutableSet<dispatch_group_t> *closing;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        group = dispatch_group_create();
+        closing = [NSMutableSet new];
     });
-    return group;
+    return closing;
 }
 
-static void TdLibAwaitPreviousClientClosed(void) {
+static void TdLibAwaitClosingClients(void) {
+    NSMutableSet<dispatch_group_t> *closing = TdLibClosingClients();
+    NSArray<dispatch_group_t> *pending;
+    @synchronized (closing) {
+        pending = closing.allObjects;
+    }
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, kTdLibCloseTimeoutSeconds * NSEC_PER_SEC);
-    if (dispatch_group_wait(TdLibClosingClients(), deadline) != 0) {
-        RCTLogWarn(@"The previous TDLib client did not close in %lld s", kTdLibCloseTimeoutSeconds);
+    for (dispatch_group_t group in pending) {
+        if (dispatch_group_wait(group, deadline) != 0) {
+            RCTLogWarn(@"A previous TDLib client did not close in %lld s", kTdLibCloseTimeoutSeconds);
+        }
+        // Forget it either way so later starts do not wait for it again.
+        @synchronized (closing) {
+            [closing removeObject:group];
+        }
     }
 }
 
 @implementation TdLibModule {
     void *_client;
     NSLock *_clientLock;
+    // Serializes td_json_client_receive between the receive loop and the
+    // low-level td_json_client_receive method.
+    NSLock *_receiveLock;
     BOOL _hasListeners;
-    BOOL _receiveLoopRunning;
-    BOOL _invalidated;
-    BOOL _closingOnInvalidate;
+    BOOL _receiveLoopRunning;  // written under _clientLock
+    BOOL _invalidated;         // written under _clientLock
+    dispatch_group_t _closingGroup;  // guarded by _clientLock; set while the client is registered as closing
     NSMutableDictionary<NSString *, RCTPromiseResolveBlock> *_pendingResolvers;
     NSMutableDictionary<NSString *, RCTPromiseRejectBlock> *_pendingRejectors;
     NSMutableDictionary<NSString *, NSDate *> *_pendingDeadlines;
@@ -52,6 +69,7 @@ RCT_EXPORT_MODULE();
         _pendingDeadlines = [NSMutableDictionary new];
         _promiseLock = [NSLock new];
         _clientLock = [NSLock new];
+        _receiveLock = [NSLock new];
         _nextRequestId = 1;
     }
     return self;
@@ -66,39 +84,50 @@ RCT_EXPORT_MODULE();
 }
 
 // The only place that tears the client down. Detaching it, stopping the
-// receive loop and taking the closing-group flag happen under _clientLock, the
-// same lock -invalidate holds, so -invalidate never sends to a destroyed
-// client and every dispatch_group_enter gets exactly one leave.
+// receive loop and taking the closing group happen under _clientLock, the same
+// lock -invalidate holds, so -invalidate never sends to a destroyed client and
+// every closing group is left exactly once.
 - (void)destroyClient {
+    // Lock order everywhere: _receiveLock, then _clientLock. Holding
+    // _receiveLock means no td_json_client_receive is using the client.
+    [_receiveLock lock];
     [_clientLock lock];
     void *c = _client;
     _client = NULL;
     _receiveLoopRunning = NO;
-    BOOL leaveGroup = _closingOnInvalidate;
-    _closingOnInvalidate = NO;
+    dispatch_group_t closingGroup = _closingGroup;
+    _closingGroup = nil;
     [_clientLock unlock];
     if (c) {
         td_json_client_destroy(c);
     }
-    if (leaveGroup) {
-        dispatch_group_leave(TdLibClosingClients());
+    [_receiveLock unlock];
+    if (closingGroup) {
+        dispatch_group_leave(closingGroup);
+        NSMutableSet<dispatch_group_t> *closing = TdLibClosingClients();
+        @synchronized (closing) {
+            [closing removeObject:closingGroup];
+        }
     }
 }
 
 - (void)invalidate {
-    _invalidated = YES;
     [_clientLock lock];
+    _invalidated = YES;
     void *c = _client;
-    if (c != NULL) {
-        if (_receiveLoopRunning) {
-            // The receive loop calls -destroyClient once TDLib reports
-            // authorizationStateClosed (or a pending destroy completes).
-            _closingOnInvalidate = YES;
-            dispatch_group_enter(TdLibClosingClients());
+    if (c != NULL && _closingGroup == nil) {
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_enter(group);
+        _closingGroup = group;
+        NSMutableSet<dispatch_group_t> *closing = TdLibClosingClients();
+        @synchronized (closing) {
+            [closing addObject:group];
         }
-        // Without the loop (low-level API) the caller may still be reading this
-        // client, so it is only asked to close.
         td_json_client_send(c, "{\"@type\":\"close\"}");
+        // The loop calls -destroyClient on authorizationStateClosed. Start it
+        // if only the low-level API was used; _receiveLock keeps it from
+        // reading while a td_json_client_receive call is still in flight.
+        [self ensureReceiveLoopLocked];
     }
     [_clientLock unlock];
     [super invalidate];
@@ -124,19 +153,29 @@ RCT_EXPORT_MODULE();
 
 // ==================== Receive Loop ====================
 
-- (void)startReceiveLoop {
+// Starts the receive loop unless it is already running. Call with _clientLock
+// held, right after the client is set, so -invalidate always sees a client
+// together with the loop state that belongs to it.
+- (void)ensureReceiveLoopLocked {
     if (_receiveLoopRunning) return;
     _receiveLoopRunning = YES;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDate *nextReap = [NSDate dateWithTimeIntervalSinceNow:5.0];
         while (self->_receiveLoopRunning) {
+            // The returned buffer is only valid until the next receive call,
+            // so copy it before releasing _receiveLock.
+            [self->_receiveLock lock];
             [self->_clientLock lock];
             void *c = self->_client;
             [self->_clientLock unlock];
-            if (c == NULL) break;
-
+            if (c == NULL) {
+                [self->_receiveLock unlock];
+                break;
+            }
             const char *response = td_json_client_receive(c, 1.0);
+            NSString *responseString = response ? [NSString stringWithUTF8String:response] : nil;
+            [self->_receiveLock unlock];
 
             // Reap timed-out requests periodically.
             if ([[NSDate date] compare:nextReap] == NSOrderedDescending) {
@@ -144,9 +183,8 @@ RCT_EXPORT_MODULE();
                 nextReap = [NSDate dateWithTimeIntervalSinceNow:5.0];
             }
 
-            if (response == NULL) continue;
+            if (responseString == nil) continue;
 
-            NSString *responseString = [NSString stringWithUTF8String:response];
             NSData *data = [responseString dataUsingEncoding:NSUTF8StringEncoding];
             NSDictionary *responseDict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if (!responseDict) continue;
@@ -204,10 +242,6 @@ RCT_EXPORT_MODULE();
             }
         }
     });
-}
-
-- (void)stopReceiveLoop {
-    _receiveLoopRunning = NO;
 }
 
 - (void)reapTimedOutRequests {
@@ -315,8 +349,13 @@ RCT_EXPORT_MODULE();
 
 RCT_EXPORT_METHOD(td_json_client_create:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject) {
     @try {
-        TdLibAwaitPreviousClientClosed();
+        TdLibAwaitClosingClients();
         [_clientLock lock];
+        if (_invalidated) {
+            [_clientLock unlock];
+            reject(@"MODULE_INVALIDATED", @"The React Native runtime that owns this module was reloaded or destroyed", nil);
+            return;
+        }
         if (_client == NULL) {
             _client = td_json_client_create();
         }
@@ -458,16 +497,20 @@ RCT_EXPORT_METHOD(td_json_client_receive:(RCTPromiseResolveBlock)resolve rejecte
     }
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [self->_receiveLock lock];
         [self->_clientLock lock];
         void *inner = self->_client;
         [self->_clientLock unlock];
         if (inner == NULL) {
+            [self->_receiveLock unlock];
             reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client not initialized", nil);
             return;
         }
         const char *response = td_json_client_receive(inner, 10.0);
-        if (response) {
-            resolve([NSString stringWithUTF8String:response]);
+        NSString *responseString = response ? [NSString stringWithUTF8String:response] : nil;
+        [self->_receiveLock unlock];
+        if (responseString) {
+            resolve(responseString);
         } else {
             reject(@"RECEIVE_ERROR", @"No response from TDLib", nil);
         }
@@ -480,8 +523,13 @@ RCT_EXPORT_METHOD(startTdLib:(NSDictionary *)parameters
                   resolve:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject) {
     @try {
-        TdLibAwaitPreviousClientClosed();
+        TdLibAwaitClosingClients();
         [_clientLock lock];
+        if (_invalidated) {
+            [_clientLock unlock];
+            reject(@"MODULE_INVALIDATED", @"The React Native runtime that owns this module was reloaded or destroyed", nil);
+            return;
+        }
         if (_client != NULL) {
             [_clientLock unlock];
             resolve(@"TDLib already started");
@@ -489,11 +537,9 @@ RCT_EXPORT_METHOD(startTdLib:(NSDictionary *)parameters
         }
         _client = td_json_client_create();
         void *c = _client;
-        [_clientLock unlock];
-
         td_json_client_send(c, "{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":0}");
-
-        [self startReceiveLoop];
+        [self ensureReceiveLoopLocked];
+        [_clientLock unlock];
 
         NSString *dbPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0]
                             stringByAppendingPathComponent:@"tdlib"];
