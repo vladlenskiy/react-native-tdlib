@@ -67,3 +67,5 @@ example/.env
 
 # Claude agent worktrees
 .claude/
+
+__pycache__/

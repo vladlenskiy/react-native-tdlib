@@ -1,0 +1,170 @@
+name: Build TDLib
+
+# Builds the TDLib binaries this package ships from a pinned tdlib/td commit:
+# libtdjni.so + TdApi.java for Android and libtdjson.xcframework + headers for
+# iOS. The result is one artifact; scripts/tdlib/install.sh puts it in place,
+# and the binaries reach master through a normal PR (so the Fresh app check
+# runs on them).
+#
+# Runs on demand, and on PRs that change the build scripts so they stay working.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "tdlib/td commit SHA or branch (default: scripts/tdlib/TDLIB_COMMIT)"
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - scripts/tdlib/**
+      - .github/workflows/tdlib-build.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tdlib-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IOS_DEPLOYMENT_TARGET: "12.0"
+  ANDROID_NDK_VERSION: 28.2.13676358
+  ANDROID_API_LEVEL: "21"
+  OPENSSL_VERSION: OpenSSL_1_1_1w
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve TDLib commit and version
+        id: resolve
+        env:
+          INPUT_COMMIT: ${{ inputs.commit }}
+        run: |
+          ref="${INPUT_COMMIT:-$(tr -d '[:space:]' < scripts/tdlib/TDLIB_COMMIT)}"
+          git init -q td && cd td
+          git fetch -q --depth 1 https://github.com/tdlib/td.git "$ref"
+          git checkout -q FETCH_HEAD
+          commit=$(git rev-parse HEAD)
+          version=$(sed -nE 's/^project\(TDLib VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "TDLib $version at $commit" >> "$GITHUB_STEP_SUMMARY"
+
+  android:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tdlib/td
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: td
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install build tools
+        run: sudo apt-get update -q && sudo apt-get install -yq gperf php-cli
+      - name: Build
+        env:
+          ABIS: ${{ matrix.abi }}
+        run: scripts/tdlib/build-android.sh td out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.abi }}
+          path: out
+          retention-days: 3
+
+  ios:
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tdlib/td
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: td
+          persist-credentials: false
+      - name: Install build tools
+        run: brew install gperf coreutils
+      - name: Build
+        run: scripts/tdlib/build-ios.sh td out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: out
+          retention-days: 3
+
+  assemble:
+    needs: [resolve, android, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - name: Assemble and check
+        env:
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p dist/android/libs dist/ios
+          for part in parts/android-*; do
+            cp -R "$part"/libs/* dist/android/libs/
+            # Every ABI job generates the same Java sources; keep one copy.
+            [ -d dist/android/java ] || cp -R "$part/java" dist/android/java
+          done
+          cp -R parts/ios/* dist/ios/
+          python3 scripts/tdlib/check-android.py dist/android "$COMMIT"
+
+          python3 - <<'EOF'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path("dist")
+          files = sorted(p for p in root.rglob("*") if p.is_file() and (p.suffix == ".so" or p.name == "libtdjson"))
+          info = {
+              "tdlib_commit": os.environ["COMMIT"],
+              "tdlib_version": os.environ["VERSION"],
+              "workflow_run": os.environ["RUN_URL"],
+              "android": {
+                  "ndk": os.environ["ANDROID_NDK_VERSION"],
+                  "api_level": int(os.environ["ANDROID_API_LEVEL"]),
+                  "openssl": os.environ["OPENSSL_VERSION"],
+              },
+              "ios": {"deployment_target": os.environ["IOS_DEPLOYMENT_TARGET"]},
+              "sha256": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+          }
+          (root / "build-info.json").write_text(json.dumps(info, indent=2) + "\n")
+          print(json.dumps(info, indent=2))
+          EOF
+          echo "ARTIFACT=tdlib-$VERSION-${COMMIT:0:10}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: dist
+          retention-days: 30
+      - name: Summary
+        run: |
+          {
+            echo "### TDLib ${{ needs.resolve.outputs.version }}"
+            echo
+            echo "Install into the repo: \`scripts/tdlib/install.sh --run ${{ github.run_id }}\`"
+            echo
+            echo '```'
+            cat dist/build-info.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
