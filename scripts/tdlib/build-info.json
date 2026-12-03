@@ -1,0 +1,20 @@
+{
+  "tdlib_commit": "d18edaa2992e9caf2968d44b5fb8bec52ebd1e66",
+  "tdlib_version": "1.8.71",
+  "workflow_run": "https://github.com/vladlenskiy/react-native-tdlib/actions/runs/47082067194",
+  "android": {
+    "ndk": "28.2.13676358",
+    "api_level": 21,
+    "openssl": "OpenSSL_1_1_1w"
+  },
+  "ios": {
+    "deployment_target": "12.0"
+  },
+  "sha256": {
+    "android/libs/arm64-v8a/libtdjni.so": "9a1cf8047d3082a13ead4924236d51f93cd50d09ce878ba4ac2212c2ef8b3f33",
+    "android/libs/armeabi-v7a/libtdjni.so": "4a0a49a91d9bb9d485d32a0695d3dc75801bfdb685659dd09da897e75c93b463",
+    "android/libs/x86_64/libtdjni.so": "8681163b9177357b5ed99f24d6ddea6c4a5ea7b469dcc4523f0f0ac86b18917a",
+    "ios/libtdjson.xcframework/ios-arm64/libtdjson.framework/libtdjson": "6cd256b51e720418dc9dd99ebaa88c6107a6772dad1e53da1954f0a637a518df",
+    "ios/libtdjson.xcframework/ios-arm64_x86_64-simulator/libtdjson.framework/libtdjson": "b00b0abc38b6a0cdb6a294cd419b1abd9aaee559082b432e680f8082639742ff"
+  }
+}

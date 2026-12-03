@@ -45,7 +45,7 @@ interface UserDetails {
 | `closeChat` | `(chatId: number)` | `Promise<{success: boolean}>` |
 | `searchChats` | `(query: string, limit: number)` | `Promise<string>` — JSON array of full chat objects matching query. |
 | `searchPublicChat` | `(username: string)` | `Promise<string>` — lookup `@username`. |
-| `joinChat` | `(chatId: number)` | `Promise<TdRawResult>` |
+| `joinChat` | `(chatId: number)` | `Promise<TdRawResult>` — `raw` is a `chatJoinResult*` object (`chatJoinResultSuccess`, `chatJoinResultRequestSent`, …). |
 | `leaveChat` | `(chatId: number)` | `Promise<TdRawResult>` |
 | `createPrivateChat` | `(userId: number)` | `Promise<string>` |
 | `getChatMember` | `(chatId: number, userId: number)` | `Promise<TdRawResult>` |
