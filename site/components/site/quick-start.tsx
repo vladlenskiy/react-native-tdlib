@@ -46,7 +46,7 @@ export function QuickStart() {
             </p>
             <CodeBlock code={INSTALL} lang="bash" />
             <p className="text-xs text-muted">
-              RN ≥ 0.60 · iOS ≥ 11 · Android minSdk ≥ 21
+              RN ≥ 0.60 · iOS ≥ 12 · Android minSdk ≥ 21
             </p>
           </div>
           <div className="flex min-w-0 flex-col gap-3">

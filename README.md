@@ -53,7 +53,7 @@ npm install react-native-tdlib
 cd ios && pod install
 ```
 
-Requires React Native ≥ 0.60 (autolinking), iOS ≥ 11, Android `minSdk` ≥ 21.
+Requires React Native ≥ 0.60 (autolinking), iOS ≥ 12, Android `minSdk` ≥ 21.
 
 ## Hello, Telegram
 

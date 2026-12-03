@@ -70,6 +70,7 @@ emitter.addListener('tdlib-update', e => {
     case 'authorizationStateWaitPhoneNumber': /* show phone input */    break;
     case 'authorizationStateWaitCode':        /* show SMS code input */ break;
     case 'authorizationStateWaitPassword':    /* show 2FA input */      break;
+    case 'authorizationStateWaitPremiumPurchase': /* login needs Telegram Premium */ break;
     case 'authorizationStateReady':           /* ✅ logged in */        break;
     case 'authorizationStateClosed':          /* logged out — rerun startTdLib */ break;
   }

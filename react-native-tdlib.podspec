@@ -9,7 +9,7 @@ Pod::Spec.new do |s|
   s.homepage     = "https://github.com/vladlenskiy/react-native-tdlib"
   s.license      = { :type => "MIT" }
   s.author       = { "Vladlen Kaveev" => "vkaveev@outlook.com" }
-  s.platform     = :ios, "11.0"
+  s.platform     = :ios, "12.0"
   s.source       = { :path => "." }
   s.source_files = "ios/**/*.h", "ios/**/*.mm"
   s.public_header_files = "ios/**/*.h"

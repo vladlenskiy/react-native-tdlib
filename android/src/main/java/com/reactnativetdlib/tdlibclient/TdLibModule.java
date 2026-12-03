@@ -847,7 +847,7 @@ public void searchChats(String query, int limit, Promise promise) {
     final int lim = Math.max(1, Math.min(limit, 50)); // sanitize limit
 
     try {
-        TdApi.SearchChats req = new TdApi.SearchChats(q, lim);
+        TdApi.SearchChats req = new TdApi.SearchChats(q, null, lim);
         client.send(req, resp -> {
             try {
                 if (resp == null) {
@@ -1154,7 +1154,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         );
 
         TdApi.InputMessageReplyTo replyTo = replyToMessageId > 0
-            ? new TdApi.InputMessageReplyToMessage((long) replyToMessageId, null, 0)
+            ? new TdApi.InputMessageReplyToMessage((long) replyToMessageId, null, 0, "")
             : null;
 
         TdApi.SendMessage request = new TdApi.SendMessage(
@@ -1489,7 +1489,8 @@ public void addComment(
                 ? new TdApi.InputMessageReplyToMessage(
                     (long) replyToMessageId,
                     null,
-                    0
+                    0,
+                    ""
                   )
                 : null;
 
