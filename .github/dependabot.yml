@@ -16,6 +16,25 @@ updates:
       example-dependencies:
         patterns:
           - "*"
+    # A React Native upgrade also changes the native projects, which
+    # Dependabot cannot do, and example/ is not built in CI. Upgrade these by
+    # regenerating example/ from the new template instead. RN packages use 0.x
+    # versions, so a minor bump is a new RN release. The template also pins
+    # the toolchain (Babel, ESLint, Jest, TypeScript, Prettier) to majors that
+    # RN supports, so major updates wait for the next template as well.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react-native"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "@react-native/*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "@react-native-community/cli*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "react-test-renderer"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   - package-ecosystem: "npm"
     directory: "/site"

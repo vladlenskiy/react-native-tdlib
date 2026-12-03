@@ -4,6 +4,13 @@ const {getDefaultConfig, mergeConfig} = require('@react-native/metro-config');
 const projectRoot = __dirname;
 const packageRoot = path.resolve(projectRoot, '..');
 
+// Matches everything under packageRoot/<subdir>, whatever characters the
+// checkout path contains.
+const under = subdir =>
+  new RegExp(
+    `^${path.join(packageRoot, subdir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\/].*`,
+  );
+
 /**
  * Metro configuration
  * https://reactnative.dev/docs/metro
@@ -28,9 +35,9 @@ const config = {
       },
     ),
     blockList: [
-      new RegExp(`${packageRoot}/node_modules/react/.*`),
-      new RegExp(`${packageRoot}/node_modules/react-native/.*`),
-      new RegExp(`${packageRoot}/\\.claude/.*`),
+      under('node_modules/react'),
+      under('node_modules/react-native'),
+      under('.claude'),
     ],
   },
 };
