@@ -296,7 +296,7 @@ const ChatsScreen: React.FC<Props> = ({onOpenChat}) => {
               </View>
             ) : !searchResults && !hasMore && chats.length > 0 ? (
               <Text style={styles.footerEnd}>· end ·</Text>
-            ) : null
+            ) : undefined
           }
           ListEmptyComponent={
             <View style={styles.empty}>

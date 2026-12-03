@@ -1,5 +1,6 @@
 import React, {useEffect, useState} from 'react';
-import {SafeAreaView, StatusBar, StyleSheet, View} from 'react-native';
+import {StatusBar, StyleSheet, View} from 'react-native';
+import {SafeAreaProvider, SafeAreaView} from 'react-native-safe-area-context';
 import TdLib from 'react-native-tdlib';
 import AuthScreen from './src/screens/AuthScreen';
 import ChatsScreen, {ChatSummary} from './src/screens/ChatsScreen';
@@ -48,10 +49,12 @@ const App: React.FC = () => {
   }
 
   return (
-    <SafeAreaView style={styles.safe}>
-      <StatusBar barStyle="dark-content" backgroundColor={colors.background} />
-      <View style={styles.container}>{body}</View>
-    </SafeAreaView>
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.safe}>
+        <StatusBar barStyle="dark-content" />
+        <View style={styles.container}>{body}</View>
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 };
 

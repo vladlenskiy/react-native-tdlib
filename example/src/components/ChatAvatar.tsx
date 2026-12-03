@@ -7,7 +7,7 @@ import React, {useEffect, useState} from 'react';
 import {Image, Platform, StyleSheet, Text, View} from 'react-native';
 import TdLib from 'react-native-tdlib';
 import {avatarColor, initialsOf} from '../theme';
-import {safeJsonParse, useTdUpdate} from '../tdlib';
+import {useTdUpdate} from '../tdlib';
 
 interface Props {
   id: number;
