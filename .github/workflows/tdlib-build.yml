@@ -94,7 +94,7 @@ jobs:
         env:
           ABIS: ${{ matrix.abi }}
         run: scripts/tdlib/build-android.sh td out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: android-${{ matrix.abi }}
           path: out
@@ -116,7 +116,7 @@ jobs:
         run: brew install gperf coreutils
       - name: Build
         run: scripts/tdlib/build-ios.sh td out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ios
           path: out
@@ -165,7 +165,7 @@ jobs:
           print(json.dumps(info, indent=2))
           EOF
           echo "ARTIFACT=tdlib-$VERSION-${COMMIT:0:10}" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT }}
           path: dist
