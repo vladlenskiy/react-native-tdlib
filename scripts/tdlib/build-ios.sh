@@ -31,6 +31,10 @@ IOS_DEPLOYMENT_TARGET=${IOS_DEPLOYMENT_TARGET:-12.0}
 JOBS=$(sysctl -n hw.ncpu)
 WORK="$TD_DIR/example/ios/rn-build"
 TD_VERSION=$(sed -nE 's/^project\(TDLib VERSION ([0-9.]+).*/\1/p' "$TD_DIR/CMakeLists.txt")
+if [ -z "$TD_VERSION" ]; then
+  echo "Could not read the TDLib version from $TD_DIR/CMakeLists.txt" >&2
+  exit 1
+fi
 
 echo "TDLib $TD_VERSION, iOS $IOS_DEPLOYMENT_TARGET+"
 

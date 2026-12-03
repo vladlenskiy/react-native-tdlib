@@ -113,7 +113,7 @@ To move to a new TDLib version:
 
 1. Put the new tdlib/td commit SHA in `scripts/tdlib/TDLIB_COMMIT`.
 2. Run the workflow from the Actions tab (it also accepts a commit as input) and wait for it to finish, about an hour.
-3. Install the result: `scripts/tdlib/install.sh --run <run id>`. It replaces the binaries, `TdApi.java`, the headers, and writes `scripts/tdlib/build-info.json` with the commit, toolchain versions and checksums.
+3. Install the result: `scripts/tdlib/install.sh --run <run id>`. It replaces the binaries, `TdApi.java`, the headers, writes `scripts/tdlib/build-info.json` with the commit, toolchain versions and checksums, and sets `TDLIB_COMMIT` to the commit the binaries were built from.
 4. Update the wrappers for any changed TDLib API, then open a PR. The `Fresh app check` builds and launches an app with the new binaries on both platforms.
 
 The build scripts live in [`scripts/tdlib/`](../scripts/tdlib/) and can also run locally on macOS (iOS) or Linux/macOS (Android) against a tdlib/td checkout.

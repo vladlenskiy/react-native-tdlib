@@ -32,12 +32,20 @@ OPENSSL_VERSION=${OPENSSL_VERSION:-OpenSSL_1_1_1w}
 
 cd "$TD_DIR/example/android"
 
-# Each upstream step refuses to overwrite its output, so a rerun reuses it.
-if [ ! -d SDK ]; then
+# Each upstream step refuses to overwrite its output. A rerun reuses the output
+# only if the step finished with the same versions; the stamp is written last,
+# so a failed or interrupted step is redone from scratch.
+SDK_STAMP="ndk=$ANDROID_NDK_VERSION"
+if [ "$(cat SDK/.rn-tdlib-stamp 2>/dev/null)" != "$SDK_STAMP" ]; then
+  rm -rf SDK third-party/openssl
   ./fetch-sdk.sh SDK "$ANDROID_NDK_VERSION"
+  echo "$SDK_STAMP" > SDK/.rn-tdlib-stamp
 fi
-if [ ! -d third-party/openssl ]; then
+OPENSSL_STAMP="ndk=$ANDROID_NDK_VERSION openssl=$OPENSSL_VERSION"
+if [ "$(cat third-party/openssl/.rn-tdlib-stamp 2>/dev/null)" != "$OPENSSL_STAMP" ]; then
+  rm -rf third-party/openssl
   ./build-openssl.sh SDK "$ANDROID_NDK_VERSION" third-party/openssl "$OPENSSL_VERSION"
+  echo "$OPENSSL_STAMP" > third-party/openssl/.rn-tdlib-stamp
 fi
 ./build-tdlib.sh SDK "$ANDROID_NDK_VERSION" third-party/openssl c++_static Java "$ANDROID_API_LEVEL" "$ABIS"
 

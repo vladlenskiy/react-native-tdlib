@@ -42,7 +42,7 @@ check_slice() {
   archs=$(lipo -archs "$binary" | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')
   [ "$archs" = "$want_archs" ] || fail "$slice: architectures '$archs', expected '$want_archs'"
 
-  local arch info platform minos want_minos
+  local arch info platform minos want_minos id
   for arch in $archs; do
     info=$(vtool -arch "$arch" -show-build "$binary")
     platform=$(awk '$1 == "platform" {print $2; exit}' <<<"$info")
@@ -57,11 +57,10 @@ check_slice() {
     fi
     [ "$minos" = "$want_minos" ] || fail "$slice ($arch): minimum iOS '$minos', expected $want_minos"
     echo "$slice ($arch): ${platform:-legacy load command}, minimum iOS $minos"
-  done
 
-  local id
-  id=$(otool -D "$binary" | tail -1)
-  [ "$id" = "@rpath/libtdjson.framework/libtdjson" ] || fail "$slice: install name '$id'"
+    id=$(otool -arch "$arch" -D "$binary" | tail -1)
+    [ "$id" = "@rpath/libtdjson.framework/libtdjson" ] || fail "$slice ($arch): install name '$id'"
+  done
 
   local plist_min
   plist_min=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$framework/Info.plist" 2>/dev/null || true)

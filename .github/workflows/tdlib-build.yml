@@ -11,19 +11,23 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: "tdlib/td commit SHA or branch (default: scripts/tdlib/TDLIB_COMMIT)"
+        description: "tdlib/td full 40-character commit SHA, branch or tag (default: scripts/tdlib/TDLIB_COMMIT)"
         required: false
         type: string
   pull_request:
     paths:
       - scripts/tdlib/**
       - .github/workflows/tdlib-build.yml
+      # Written by install.sh when the binaries are updated; the binary update
+      # PR does not need to rebuild what it installs.
+      - "!scripts/tdlib/build-info.json"
 
 permissions:
   contents: read
 
 concurrency:
-  group: tdlib-build-${{ github.ref }}
+  # Manual runs for different commits on the same branch run side by side.
+  group: tdlib-build-${{ github.ref }}-${{ inputs.commit }}
   cancel-in-progress: true
 
 env:
@@ -46,11 +50,20 @@ jobs:
           INPUT_COMMIT: ${{ inputs.commit }}
         run: |
           ref="${INPUT_COMMIT:-$(tr -d '[:space:]' < scripts/tdlib/TDLIB_COMMIT)}"
+          # GitHub serves only full SHAs over the git protocol.
+          if [[ "$ref" =~ ^[0-9a-f]{7,39}$ ]]; then
+            echo "::error::'$ref' looks like a short commit SHA; pass the full 40-character SHA" >&2
+            exit 1
+          fi
           git init -q td && cd td
           git fetch -q --depth 1 https://github.com/tdlib/td.git "$ref"
           git checkout -q FETCH_HEAD
           commit=$(git rev-parse HEAD)
           version=$(sed -nE 's/^project\(TDLib VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)
+          if [ -z "$version" ]; then
+            echo "::error::could not read the TDLib version from CMakeLists.txt at $commit" >&2
+            exit 1
+          fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "TDLib $version at $commit" >> "$GITHUB_STEP_SUMMARY"
