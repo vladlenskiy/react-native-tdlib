@@ -38,6 +38,7 @@ None currently intended. A few historical gotchas that are already fixed:
 - **`destroy` on iOS** — now calls `td_json_client_destroy` and cleans up the pending-promise table.
 - **`authorizationStateClosed` auto-reset** — both platforms destroy the native client on close so the next `startTdLib` starts fresh.
 - **`forum_topic_id` width** — cast to `int` on both platforms to match the current TDLib schema.
+- **Forum topic on iOS** — `getChatMessagePosition` and `addComment` sent the topic under `message_topic`, a key TDLib ignores, and `getMessageThreadHistory` sent `message_thread_id` instead of `message_id`. iOS now uses `topic_id` and `message_id` like the Android bindings.
 
 ## When you call something not yet wrapped
 

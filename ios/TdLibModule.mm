@@ -983,7 +983,7 @@ RCT_EXPORT_METHOD(getMessageThreadHistory:(double)chatId
     NSDictionary *request = @{
         @"@type": @"getMessageThreadHistory",
         @"chat_id": @((long long)chatId),
-        @"message_thread_id": @((long long)messageThreadId),
+        @"message_id": @((long long)messageThreadId),
         @"from_message_id": @((long long)fromMessageId),
         @"offset": @(offset),
         @"limit": @(MAX(1, limit))
@@ -1004,7 +1004,7 @@ RCT_EXPORT_METHOD(getChatMessagePosition:(double)chatId
     } mutableCopy];
 
     if (threadId != 0) {
-        request[@"message_topic"] = @{@"@type": @"messageTopicForum", @"forum_topic_id": @((int)threadId)};
+        request[@"topic_id"] = @{@"@type": @"messageTopicForum", @"forum_topic_id": @((int)threadId)};
     }
 
     [self sendTdLibRequest:request resolve:^(id result) {
@@ -1053,7 +1053,7 @@ RCT_EXPORT_METHOD(addComment:(double)chatId
     } mutableCopy];
 
     if (threadId != 0) {
-        request[@"message_topic"] = @{@"@type": @"messageTopicForum", @"forum_topic_id": @((int)threadId)};
+        request[@"topic_id"] = @{@"@type": @"messageTopicForum", @"forum_topic_id": @((int)threadId)};
     }
 
     if (replyToMessageId > 0) {
