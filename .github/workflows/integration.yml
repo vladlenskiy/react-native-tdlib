@@ -65,6 +65,14 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # Keeps Gradle plugins and dependencies in the Actions cache, so a
+      # plugin portal hiccup does not fail the build. master runs write the
+      # cache; PR runs read it.
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+          add-job-summary: on-failure
+
       - name: Pack the library
         run: npm pack --pack-destination "$RUNNER_TEMP"
 
@@ -95,7 +103,13 @@ jobs:
 
       - name: Build the release APK
         working-directory: ${{ env.APP_DIR }}/android
-        run: ./gradlew assembleRelease -PreactNativeArchitectures=x86_64 --no-daemon
+        # One retry for transient network errors (plugin portal, Maven Central).
+        run: |
+          for attempt in 1 2; do
+            ./gradlew assembleRelease -PreactNativeArchitectures=x86_64 --no-daemon && exit 0
+            echo "::warning::Gradle build failed on attempt $attempt"
+          done
+          exit 1
 
       - name: Enable KVM
         run: |
