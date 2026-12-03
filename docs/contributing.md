@@ -100,7 +100,23 @@ npm run release
 
 [release-it](https://github.com/release-it/release-it) suggests the next version from the Conventional Commits since the last tag, updates `package.json` and `CHANGELOG.md`, commits, and pushes a `v*` tag. The tag triggers [`release.yml`](../.github/workflows/release.yml), which runs the tests, publishes to npm through Trusted Publishing with provenance, and creates the GitHub Release.
 
-The prebuilt binaries in `ios/Libraries/tdjson/` and `android/src/main/jniLibs/` are checked into the repo and shipped via the npm tarball — no separate build step needed at publish time.
+The prebuilt binaries in `ios/Libraries/tdjson/` and `android/src/main/jniLibs/` are checked into the repo and shipped via the npm tarball, so publishing needs no native build step.
+
+## Updating TDLib
+
+The binaries are built by the [`Build TDLib`](../.github/workflows/tdlib-build.yml) workflow from the tdlib/td commit in [`scripts/tdlib/TDLIB_COMMIT`](../scripts/tdlib/TDLIB_COMMIT), using TDLib's own Android and iOS build scripts:
+
+- Android: `libtdjni.so` for arm64-v8a, armeabi-v7a and x86_64 plus the generated `TdApi.java`, NDK r28 (16 KB page alignment), minimum API 21.
+- iOS: `libtdjson.xcframework` with a device slice (arm64) and a simulator slice (arm64, x86_64), minimum iOS 12.0.
+
+To move to a new TDLib version:
+
+1. Put the new tdlib/td commit SHA in `scripts/tdlib/TDLIB_COMMIT`.
+2. Run the workflow from the Actions tab (it also accepts a commit as input) and wait for it to finish, about an hour.
+3. Install the result: `scripts/tdlib/install.sh --run <run id>`. It replaces the binaries, `TdApi.java`, the headers, writes `scripts/tdlib/build-info.json` with the commit, toolchain versions and checksums, and sets `TDLIB_COMMIT` to the commit the binaries were built from.
+4. Update the wrappers for any changed TDLib API, then open a PR. The `Fresh app check` builds and launches an app with the new binaries on both platforms.
+
+The build scripts live in [`scripts/tdlib/`](../scripts/tdlib/) and can also run locally on macOS (iOS) or Linux/macOS (Android) against a tdlib/td checkout.
 
 ## Code of conduct
 
