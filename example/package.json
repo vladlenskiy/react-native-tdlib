@@ -10,32 +10,32 @@
     "test": "jest"
   },
   "dependencies": {
-    "react": "19.3.0",
+    "react": "19.3.1",
     "react-native": "0.88.1",
     "react-native-safe-area-context": "^5.5.2",
     "react-native-tdlib": "file:../"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",
-    "@babel/preset-env": "^7.25.3",
-    "@babel/runtime": "^7.25.0",
-    "@react-native-community/cli": "20.2.0",
-    "@react-native-community/cli-platform-android": "20.2.0",
-    "@react-native-community/cli-platform-ios": "20.2.0",
+    "@babel/preset-env": "^8.1.4",
+    "@babel/runtime": "^8.1.4",
+    "@react-native-community/cli": "21.0.0",
+    "@react-native-community/cli-platform-android": "21.0.0",
+    "@react-native-community/cli-platform-ios": "21.0.0",
     "@react-native/babel-preset": "0.88.1",
     "@react-native/eslint-config": "0.88.1",
     "@react-native/jest-preset": "0.88.1",
     "@react-native/metro-config": "0.88.1",
     "@react-native/typescript-config": "0.88.1",
-    "@types/jest": "^29.5.13",
+    "@types/jest": "^30.0.0",
     "@types/react": "^19.2.0",
     "@types/react-test-renderer": "^19.1.0",
-    "eslint": "^8.19.0",
-    "jest": "^29.6.3",
-    "prettier": "2.8.8",
-    "react-native-dotenv": "^3.4.11",
-    "react-test-renderer": "19.3.0",
-    "typescript": "^6.0.3"
+    "eslint": "^10.16.0",
+    "jest": "^30.5.2",
+    "prettier": "3.10.1",
+    "react-native-dotenv": "^5.0.0",
+    "react-test-renderer": "19.3.1",
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">= 22.11.0"
