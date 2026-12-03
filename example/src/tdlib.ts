@@ -25,7 +25,12 @@ export const TDLIB_PARAMETERS: TdLibParameters = {
   system_language_code: 'en',
 };
 
-export const tdEmitter = new NativeEventEmitter(NativeModules.TdLibModule);
+/** Payload of the `tdlib-update` event: TDLib update type and its raw JSON. */
+export type TdUpdateEvent = {type: string; raw: string};
+
+export const tdEmitter = new NativeEventEmitter<{
+  'tdlib-update': [TdUpdateEvent];
+}>(NativeModules.TdLibModule);
 
 export type AuthState =
   | 'loading'

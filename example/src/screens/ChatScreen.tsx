@@ -186,11 +186,12 @@ const ChatScreen: React.FC<Props> = ({chat, meId, onBack}) => {
     pendingViewRef.current.clear();
     TdLib.openChat(chat.id).catch(() => {});
     loadHistory(0);
+    const typingTimers = typingTimersRef.current;
     return () => {
       if (viewTimerRef.current) clearTimeout(viewTimerRef.current);
       if (entitiesTimerRef.current) clearTimeout(entitiesTimerRef.current);
-      typingTimersRef.current.forEach(t => clearTimeout(t));
-      typingTimersRef.current.clear();
+      typingTimers.forEach(t => clearTimeout(t));
+      typingTimers.clear();
       TdLib.closeChat(chat.id).catch(() => {});
     };
   }, [chat.id, loadHistory]);
