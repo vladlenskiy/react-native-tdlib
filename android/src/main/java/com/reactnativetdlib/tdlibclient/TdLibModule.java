@@ -1567,6 +1567,99 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
 }
 
 
+    @Override
+    @ReactMethod
+    public void addChannelComment(
+        double chatId,
+        double messageThreadId,
+        double replyToMessageId,
+        String text,
+        Promise promise
+    ) {
+        try {
+            if (client == null) {
+                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+                return;
+            }
+            if (messageThreadId <= 0) {
+                promise.reject("ADD_CHANNEL_COMMENT_ERROR", "messageThreadId must be a positive message thread id");
+                return;
+            }
+
+            TdApi.InputMessageText content = new TdApi.InputMessageText(
+                new TdApi.FormattedText(text, null),
+                null,
+                true
+            );
+
+            TdApi.InputMessageReplyTo replyTo =
+                replyToMessageId > 0
+                    ? new TdApi.InputMessageReplyToMessage(
+                        (long) replyToMessageId,
+                        null,
+                        0,
+                        ""
+                      )
+                    : null;
+
+            TdApi.SendMessage sendMessage = new TdApi.SendMessage(
+                (long) chatId,
+                new TdApi.MessageTopicThread((long) messageThreadId),
+                replyTo,
+                null,
+                null,
+                content
+            );
+
+            client.send(sendMessage, result -> {
+                if (result instanceof TdApi.Message) {
+                    promise.resolve(gson.toJson(result));
+                } else {
+                    promise.reject("SEND_FAILED", gson.toJson(result));
+                }
+            });
+        } catch (Exception e) {
+            promise.reject("ADD_CHANNEL_COMMENT_ERROR", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void getChannelCommentPosition(double chatId, double messageId, double messageThreadId, Promise promise) {
+        try {
+            if (client == null) {
+                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+                return;
+            }
+            if (messageThreadId <= 0) {
+                promise.reject("GET_CHANNEL_COMMENT_POSITION_ERROR", "messageThreadId must be a positive message thread id");
+                return;
+            }
+
+            TdApi.GetChatMessagePosition request = new TdApi.GetChatMessagePosition(
+                (long) chatId,
+                new TdApi.MessageTopicThread((long) messageThreadId),
+                new TdApi.SearchMessagesFilterEmpty(),
+                (long) messageId
+            );
+
+            client.send(request, object -> {
+                if (object instanceof TdApi.Count) {
+                    WritableMap result = Arguments.createMap();
+                    result.putString("raw", gson.toJson(object));
+                    result.putInt("count", ((TdApi.Count) object).count);
+                    promise.resolve(result);
+                } else if (object instanceof TdApi.Error) {
+                    promise.reject("GET_CHANNEL_COMMENT_POSITION_ERROR", ((TdApi.Error) object).message);
+                } else {
+                    promise.reject("GET_CHANNEL_COMMENT_POSITION_ERROR", gson.toJson(object));
+                }
+            });
+        } catch (Exception e) {
+            promise.reject("GET_CHANNEL_COMMENT_POSITION_ERROR", e.getMessage());
+        }
+    }
+
         @Override
         @ReactMethod
         public void deleteComment(double chatId, double messageId, Promise promise) {

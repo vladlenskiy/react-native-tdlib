@@ -82,6 +82,17 @@ export interface Spec extends TurboModule {
     replyToMessageId: number,
     text: string,
   ): Promise<UnsafeObject>;
+  addChannelComment(
+    chatId: number,
+    messageThreadId: number,
+    replyToMessageId: number,
+    text: string,
+  ): Promise<UnsafeObject>;
+  getChannelCommentPosition(
+    chatId: number,
+    messageId: number,
+    messageThreadId: number,
+  ): Promise<UnsafeObject>;
   deleteComment(chatId: number, messageId: number): Promise<UnsafeObject>;
 
   // Reactions

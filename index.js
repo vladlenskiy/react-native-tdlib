@@ -59,6 +59,14 @@ export default {
 
   // Comments
   addComment: TdLibModule.addComment,
+  addChannelComment: (chatId, messageThreadId, text, replyToMessageId) =>
+    TdLibModule.addChannelComment(
+      chatId,
+      messageThreadId,
+      replyToMessageId ?? 0,
+      text,
+    ),
+  getChannelCommentPosition: TdLibModule.getChannelCommentPosition,
   deleteComment: TdLibModule.deleteComment,
 
   // Reactions

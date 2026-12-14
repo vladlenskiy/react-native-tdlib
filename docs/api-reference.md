@@ -69,8 +69,23 @@ interface UserDetails {
 
 | Method | Signature | Returns |
 |---|---|---|
-| `addComment` | `(chatId, threadId, replyToMessageId, text)` | `Promise<string>` |
+| `addComment` | `(chatId, threadId, replyToMessageId, text)` | `Promise<string>` — `threadId` is a forum topic id (`messageTopicForum`); pass `0` for no topic. |
+| `addChannelComment` | `(chatId, messageThreadId, text, replyToMessageId?)` | `Promise<string>` — comment under a channel post (`messageTopicThread`). See below. |
+| `getChannelCommentPosition` | `(chatId, messageId, messageThreadId)` | `Promise<{raw: string, count?: number}>` — position inside a channel comment thread. |
 | `deleteComment` | `(chatId, messageId)` | `Promise<boolean>` |
+
+Comments on a channel post live in the channel's linked discussion group,
+not in the channel. Call `getMessageThread(channelChatId, postMessageId)`
+first and pass the `chat_id` and `message_thread_id` from its result:
+
+```js
+const thread = JSON.parse((await TdLib.getMessageThread(channelId, postId)).raw);
+await TdLib.addChannelComment(thread.chat_id, thread.message_thread_id, 'Nice post');
+```
+
+`addComment` and `getChatMessagePosition` send their `threadId` as a forum
+topic id, which TDLib defines as a 32-bit integer, so they cannot address a
+channel comment thread. Message thread ids are 53-bit.
 
 ## Reactions
 
