@@ -7,7 +7,7 @@ npm install react-native-tdlib
 cd ios && pod install
 ```
 
-Requirements: React Native ≥ 0.60, iOS ≥ 11, Android `minSdk` ≥ 21.
+Requirements: React Native ≥ 0.76 with the New Architecture turned on (the default since 0.76), iOS ≥ 15.1, Android `minSdk` ≥ 24. From 3.0.0 the library is a TurboModule and does not load in apps on the old architecture; those apps can stay on 2.x.
 
 Autolinking takes care of linking the module. The prebuilt TDLib binaries (iOS `xcframework`, Android `.so` libraries for `arm64-v8a`, `armeabi-v7a`, `x86_64`) ship inside the package — no extra setup.
 

@@ -1,10 +1,14 @@
-import { NativeModules } from "react-native";
+import { TurboModuleRegistry } from "react-native";
 
-const { TdLibModule } = NativeModules;
+// TdLibModule is a TurboModule. Its spec, src/NativeTdLib.ts, is what codegen
+// reads to build the native interfaces; this file only looks the module up.
+const TdLibModule = TurboModuleRegistry.get("TdLibModule");
 
 if (!TdLibModule) {
   throw new Error(
-    "TdLibModule not linked. Make sure the library is properly installed.",
+    "TdLibModule not found. react-native-tdlib 3 needs the New Architecture " +
+      "(React Native 0.76 or newer with newArchEnabled). Make sure the " +
+      "library is installed and the app was rebuilt.",
   );
 }
 

@@ -18,5 +18,7 @@ Pod::Spec.new do |s|
   s.pod_target_xcconfig = {
     "HEADER_SEARCH_PATHS" => "\"$(PODS_TARGET_SRCROOT)/ios/Libraries/tdjson/include\""
   }
-  s.dependency "React-Core"
+  # Adds React-Core, the codegen output (RNTdLibSpec) and the other
+  # TurboModule dependencies. Needs React Native 0.71 or newer.
+  install_modules_dependencies(s)
 end

@@ -52,7 +52,7 @@ import androidx.annotation.NonNull;
 
 
 
-public class TdLibModule extends ReactContextBaseJavaModule {
+public class TdLibModule extends NativeTdLibSpec {
     private static final String TAG = "TdLibModule";
     private final Gson gson = TdLibJson.GSON;
 
@@ -196,6 +196,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
     }
 
     // ==================== Base API ====================
+    @Override
     @ReactMethod
     public void td_json_client_create(Promise promise) {
         whenDatabaseFree(promise, () -> {
@@ -218,6 +219,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         });
     }
 
+    @Override
     @ReactMethod
     public void td_json_client_execute(ReadableMap request, Promise promise) {
         try {
@@ -240,6 +242,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void td_json_client_send(ReadableMap request, Promise promise) {
         try {
@@ -260,6 +263,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void getTextEntities(String text, Promise promise) {
         try {
@@ -274,6 +278,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void td_json_client_receive(Promise promise) {
         try {
@@ -322,6 +327,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
 
     // ==================== High-Level API ====================
 
+    @Override
     @ReactMethod
     public void startTdLib(ReadableMap parameters, Promise promise) {
         if (client != null) {
@@ -385,6 +391,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void getAuthorizationState(Promise promise) {
         try {
@@ -417,6 +424,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void login(ReadableMap userDetails, Promise promise) {
         try {
@@ -439,6 +447,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void verifyPhoneNumber(String code, Promise promise) {
         try {
@@ -461,6 +470,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void verifyPassword(String password, Promise promise) {
         try {
@@ -483,6 +493,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+    @Override
     @ReactMethod
     public void logout(Promise promise) {
         try {
@@ -507,6 +518,7 @@ public class TdLibModule extends ReactContextBaseJavaModule {
         }
     }
 
+@Override
 @ReactMethod
 public void destroy(Promise promise) {
     try {
@@ -539,6 +551,7 @@ public void destroy(Promise promise) {
 
 
 
+    @Override
     @ReactMethod
     public void createPrivateChat(double userId, Promise promise) {
         try {
@@ -565,6 +578,7 @@ public void destroy(Promise promise) {
     }
 
 
+    @Override
     @ReactMethod
     public void getProfile(Promise promise) {
         try {
@@ -585,6 +599,7 @@ public void destroy(Promise promise) {
         }
     }
 
+    @Override
     @ReactMethod
     public void getUserProfile(double userId, Promise promise) {
         try {
@@ -605,6 +620,7 @@ public void destroy(Promise promise) {
         }
     }
 
+@Override
 @ReactMethod
 public void getUserFull(double userId, Promise promise) {
     try {
@@ -683,8 +699,11 @@ public void getUserFull(double userId, Promise promise) {
     }
 }
 
+    @Override
     @ReactMethod
-    public void getUserProfilePhotos(double userId, int offset, int limit, Promise promise) {
+    public void getUserProfilePhotos(double userId, double offsetArg, double limitArg, Promise promise) {
+        int offset = (int) offsetArg;
+        int limit = (int) limitArg;
         try {
             long uid = (long) userId; // تبدیل به long
             TdApi.GetUserProfilePhotos request = new TdApi.GetUserProfilePhotos(uid, offset, limit);
@@ -704,6 +723,7 @@ public void getUserFull(double userId, Promise promise) {
         }
     }
 
+    @Override
     @ReactMethod
     public void getUsersCompat(ReadableArray userIds, Promise promise) {
         try {
@@ -746,6 +766,7 @@ public void getUserFull(double userId, Promise promise) {
         }
     }
 
+    @Override
     @ReactMethod
     public void getMessagesCompat(double chatId, ReadableArray messageIds, Promise promise) {
         try {
@@ -776,6 +797,7 @@ public void getUserFull(double userId, Promise promise) {
     }
 
 
+@Override
 @ReactMethod
 public void searchPublicChat(String username, Promise promise) {
     if (client == null) {
@@ -836,8 +858,10 @@ public void searchPublicChat(String username, Promise promise) {
 
 
 
+@Override
 @ReactMethod
-public void searchChats(String query, int limit, Promise promise) {
+public void searchChats(String query, double limitArg, Promise promise) {
+    int limit = (int) limitArg;
     if (client == null) {
         promise.reject("NO_CLIENT", "TDLib client is not initialized");
         return;
@@ -926,8 +950,11 @@ public void searchChats(String query, int limit, Promise promise) {
 
 
 
+    @Override
     @ReactMethod
-    public void getChatHistory(double chatId, double fromMessageId, int limit, int offset, Promise promise) {
+    public void getChatHistory(double chatId, double fromMessageId, double limitArg, double offsetArg, Promise promise) {
+        int limit = (int) limitArg;
+        int offset = (int) offsetArg;
         try {
             TdApi.GetChatHistory request = new TdApi.GetChatHistory(
                     (long) chatId,
@@ -960,8 +987,10 @@ public void searchChats(String query, int limit, Promise promise) {
         }
     }
 
+    @Override
     @ReactMethod
-    public void downloadFile(int fileId, Promise promise) {
+    public void downloadFile(double fileIdArg, Promise promise) {
+        int fileId = (int) fileIdArg;
         try {
             TdApi.DownloadFile request = new TdApi.DownloadFile(fileId, 1, 0, 0, true);
             client.send(request, object -> {
@@ -976,6 +1005,7 @@ public void searchChats(String query, int limit, Promise promise) {
         }
     }
 
+    @Override
     @ReactMethod
     public void downloadFileByRemoteId(String remoteId, Promise promise) {
         try {
@@ -1045,8 +1075,10 @@ public void searchChats(String query, int limit, Promise promise) {
   }
 }
 
+    @Override
     @ReactMethod
-    public void cancelDownloadFile(int fileId, boolean onlyIfPending, Promise promise) {
+    public void cancelDownloadFile(double fileIdArg, boolean onlyIfPending, Promise promise) {
+        int fileId = (int) fileIdArg;
         try {
             TdApi.CancelDownloadFile request = new TdApi.CancelDownloadFile(fileId, onlyIfPending);
             client.send(request, object -> {
@@ -1061,6 +1093,7 @@ public void searchChats(String query, int limit, Promise promise) {
         }
     }
 
+    @Override
     @ReactMethod
     public void cancelDownloadByRemoteId(String remoteFileId, boolean onlyIfPending, Promise promise) {
         try {
@@ -1115,8 +1148,10 @@ public void searchChats(String query, int limit, Promise promise) {
         }
     }
 
+    @Override
     @ReactMethod
-    public void getFile(int fileId, Promise promise) {
+    public void getFile(double fileIdArg, Promise promise) {
+        int fileId = (int) fileIdArg;
         try {
             TdApi.GetFile request = new TdApi.GetFile(fileId);
             client.send(request, object -> {
@@ -1130,6 +1165,7 @@ public void searchChats(String query, int limit, Promise promise) {
         }
     }
 
+@Override
 @ReactMethod
 public void sendMessage(double chatId, String text, double replyToMessageId, Promise promise) {
     try {
@@ -1177,6 +1213,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     }
 }
 
+    @Override
     @ReactMethod
     public void getMessage(double chatId, double messageId, Promise promise) {
         try {
@@ -1212,6 +1249,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
     public void openChat(double chatId, Promise promise) {
         try {
@@ -1238,6 +1276,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
     public void closeChat(double chatId, Promise promise) {
         try {
@@ -1256,6 +1295,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
 }
 
 
+    @Override
     @ReactMethod
     public void getAddedReactions(double chatId, double messageId, Promise promise) {
         try {
@@ -1281,6 +1321,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
     public void getChat(double chatId, Promise promise) {
         try {
@@ -1296,6 +1337,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
     public void getSupergroup(double supergroupId, Promise promise) {
         try {
@@ -1312,6 +1354,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     }
 
 
+    @Override
     @ReactMethod
     public void joinChat(double chatId, Promise promise) {
         try {
@@ -1327,6 +1370,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
     public void leaveChat(double chatId, Promise promise) {
         try {
@@ -1342,6 +1386,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
     public void getChatMember(double chatId, double userId, Promise promise) {
         try {
@@ -1358,6 +1403,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
     public void getMessageThread(double chatId, double messageId, Promise promise) {
         try {
@@ -1373,8 +1419,11 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+    @Override
     @ReactMethod
-    public void getMessageThreadHistory(double chatId, double messageThreadId, double fromMessageId,int offset, int limit, Promise promise) {
+    public void getMessageThreadHistory(double chatId, double messageThreadId, double fromMessageId, double offsetArg, double limitArg, Promise promise) {
+        int offset = (int) offsetArg;
+        int limit = (int) limitArg;
         try {
             int safeLimit = Math.max(limit, 1);
             int safeOffset = offset > 0 ? 0 : offset; // مطمئن شو offset مثبت نیست
@@ -1398,6 +1447,7 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
+@Override
 @ReactMethod
 public void getChatMessagePosition(double chatId, double messageId, double threadId, Promise promise) {
     try {
@@ -1432,6 +1482,7 @@ public void getChatMessagePosition(double chatId, double messageId, double threa
 
 
 
+    @Override
     @ReactMethod
     public void viewMessages(double chatId, ReadableArray messageIds, boolean forceRead, Promise promise) {
         try {
@@ -1455,14 +1506,9 @@ public void getChatMessagePosition(double chatId, double messageId, double threa
         }
     }
 
+@Override
 @ReactMethod
-public void addComment(
-    double chatId,
-    double threadId,
-    double replyToMessageId,
-    String text,
-    Promise promise
-) {
+public void addComment(double chatId, double threadId, double replyToMessageId, String text, Promise promise) {
     try {
         TdApi.InputMessageText content = new TdApi.InputMessageText(
             new TdApi.FormattedText(text, null),
@@ -1521,6 +1567,7 @@ public void addComment(
 }
 
 
+        @Override
         @ReactMethod
         public void deleteComment(double chatId, double messageId, Promise promise) {
             try {
@@ -1542,6 +1589,7 @@ public void addComment(
             }
         }
 
+        @Override
         @ReactMethod
         public void deleteMessages(double chatId, ReadableArray messageIds, boolean revoke, Promise promise) {
             try {
@@ -1579,8 +1627,9 @@ public void addComment(
 
 
 
+   @Override
    @ReactMethod
-    public void echoToJs(ReadableMap message) {
+   public void echoToJs(ReadableMap message) {
         WritableMap result = Arguments.createMap();
         result.putMap("payload", message);
         result.putString("type", "EchoFromJava");
@@ -1591,14 +1640,18 @@ public void addComment(
     }
 
     // Required to support EventEmitter in JS
+    @Override
     @ReactMethod
     public void addListener(String eventName) {}
+    @Override
     @ReactMethod
     public void removeListeners(double count) {}
 
 
+    @Override
     @ReactMethod
-    public void loadChats(int limit, Promise promise) {
+    public void loadChats(double limitArg, Promise promise) {
+        int limit = (int) limitArg;
         try {
             if (client == null) {
                 promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
@@ -1624,8 +1677,10 @@ public void addComment(
         }
     }
 
+    @Override
     @ReactMethod
-    public void getChats(int limit, Promise promise) {
+    public void getChats(double limitArg, Promise promise) {
+        int limit = (int) limitArg;
         try {
             if (client == null) {
                 promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
@@ -1694,6 +1749,7 @@ public void addComment(
         }
     }
 
+    @Override
     @ReactMethod
     public void getOption(String name, Promise promise) {
         try {
@@ -1724,6 +1780,7 @@ public void addComment(
         }
     }
 
+    @Override
     @ReactMethod
     public void setOption(String name, ReadableMap value, Promise promise) {
         try {
@@ -1762,6 +1819,7 @@ public void addComment(
         }
     }
 
+    @Override
     @ReactMethod
     public void addMessageReaction(double chatId, double messageId, String emoji, Promise promise) {
         try {
@@ -1789,6 +1847,7 @@ public void addComment(
 
 
 
+    @Override
     @ReactMethod
     public void removeMessageReaction(double chatId, double messageId, String emoji, Promise promise) {
         try {
