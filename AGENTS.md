@@ -119,9 +119,11 @@ checkbox:
 
 If an AI agent did meaningful work on the change, tick the box. A
 ticked box labels the PR `maybe automated`, and it will be closed in
-3 days unless a maintainer confirms ownership and you provide
-device-test evidence from the example app on iOS and Android (Jest
-output alone is not sufficient — the suite mocks the native bridge).
+7 days unless a maintainer confirms ownership with the `reviewed`
+label. A PR that adds a native method also needs device-test evidence
+from the example app on iOS and Android (Jest output alone is not
+sufficient — the suite mocks the native bridge); JS, docs, CI and
+other changes do not.
 
 Leave the box unticked only if the PR is entirely human-authored.
 Ticking the box is opt-in disclosure, not a punishment — it lets the
