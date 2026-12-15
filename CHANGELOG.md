@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.5.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v2.4.0...v2.5.0) (2026-12-15)
+
+### Features
+
+* update TDLib to 1.8.71 on iOS and Android ([2e8ca0e](https://github.com/vladlenskiy/react-native-tdlib/commit/2e8ca0e3e06ed51decf1a757bb2217a93bac2fe0))
+
+### Bug Fixes
+
+* **android:** take SDK levels from the app's root project ([a457bf4](https://github.com/vladlenskiy/react-native-tdlib/commit/a457bf4063a6944e07122d39865d9997148137e2))
+* **build:** address review findings in the TDLib build scripts ([161a1bf](https://github.com/vladlenskiy/react-native-tdlib/commit/161a1bf4f0b1e1f61e28b1119aab3d499e0d92b7))
+* close the TDLib client when the JS runtime reloads ([7677ed7](https://github.com/vladlenskiy/react-native-tdlib/commit/7677ed74660f9b9af0ad227c026d41419cf26437))
+* **example:** also hold back major updates in example/ until the next RN template ([835fa83](https://github.com/vladlenskiy/react-native-tdlib/commit/835fa83864b946d7cadb37084a82bbc66b0301ff)), references [#187](https://github.com/vladlenskiy/react-native-tdlib/issues/187)
+* **example:** keep RN upgrades out of Dependabot and harden Metro and Jest setup ([753beea](https://github.com/vladlenskiy/react-native-tdlib/commit/753beea7537ef64141a977efde34c7b005cd1d18))
+* **example:** require patched activesupport and concurrent-ruby in the Gemfile ([bd1c535](https://github.com/vladlenskiy/react-native-tdlib/commit/bd1c5352e84fa0f482e8906a252945117dc3372c))
+* **example:** require Ruby 3.1 to match the activesupport 7.2 floor ([d88649b](https://github.com/vladlenskiy/react-native-tdlib/commit/d88649b27c2ec8db81850725c9eaaebeba3a51a1))
+* **ios:** send forum topic and thread ids under the schema field names ([c75ee49](https://github.com/vladlenskiy/react-native-tdlib/commit/c75ee49023f80f907a74f69312165120bd62e949))
+* **ios:** tear the client down when a low-level receive gets Closed ([d370e57](https://github.com/vladlenskiy/react-native-tdlib/commit/d370e5777122e8ac408b62bc09e2c9ea092ee366))
+* serialize client teardown with invalidation ([a4c5bea](https://github.com/vladlenskiy/react-native-tdlib/commit/a4c5bea223391406d457994418cec4626f7002c4))
+* track every closing TDLib client across reloads ([9366678](https://github.com/vladlenskiy/react-native-tdlib/commit/93666783b77d5539a7b4f058c39f4c16989dbfec))
+
 ## [2.4.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v2.3.0...v2.4.0) (2026-11-25)
 
 ### Features
