@@ -36,7 +36,6 @@ const mockMethods = {
   deleteMessages: jest.fn(),
   addComment: jest.fn(),
   addChannelComment: jest.fn(),
-  getChannelCommentPosition: jest.fn(),
   deleteComment: jest.fn(),
   addMessageReaction: jest.fn(),
   removeMessageReaction: jest.fn(),
@@ -88,8 +87,8 @@ describe('react-native-tdlib', () => {
   });
 
   describe('method count', () => {
-    it('exports exactly 55 methods', () => {
-      expect(Object.keys(TdLib)).toHaveLength(55);
+    it('exports exactly 54 methods', () => {
+      expect(Object.keys(TdLib)).toHaveLength(54);
     });
   });
 
@@ -198,15 +197,6 @@ describe('react-native-tdlib', () => {
         4294967296,
         777,
         'Agreed',
-      );
-    });
-
-    it('delegates getChannelCommentPosition with chatId, messageId and messageThreadId', () => {
-      TdLib.getChannelCommentPosition(-1001234567890, 888, 4294967296);
-      expect(mockMethods.getChannelCommentPosition).toHaveBeenCalledWith(
-        -1001234567890,
-        888,
-        4294967296,
       );
     });
   });

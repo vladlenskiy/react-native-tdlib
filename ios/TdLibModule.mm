@@ -1112,39 +1112,6 @@ RCT_EXPORT_METHOD(addChannelComment:(double)chatId
     [self sendTdLibRequest:request resolve:resolve reject:reject];
 }
 
-RCT_EXPORT_METHOD(getChannelCommentPosition:(double)chatId
-                  messageId:(double)messageId
-                  messageThreadId:(double)messageThreadId
-                  resolve:(RCTPromiseResolveBlock)resolve
-                  reject:(RCTPromiseRejectBlock)reject) {
-    if (messageThreadId <= 0) {
-        reject(@"GET_CHANNEL_COMMENT_POSITION_ERROR", @"messageThreadId must be a positive message thread id", nil);
-        return;
-    }
-
-    NSDictionary *request = @{
-        @"@type": @"getChatMessagePosition",
-        @"chat_id": @((long long)chatId),
-        @"topic_id": @{
-            @"@type": @"messageTopicThread",
-            @"message_thread_id": @((long long)messageThreadId)
-        },
-        @"filter": @{@"@type": @"searchMessagesFilterEmpty"},
-        @"message_id": @((long long)messageId)
-    };
-
-    [self sendTdLibRequest:request resolve:^(id result) {
-        NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-
-        NSMutableDictionary *response = [@{@"raw": result ?: @""} mutableCopy];
-        if (dict[@"count"]) {
-            response[@"count"] = dict[@"count"];
-        }
-        resolve(response);
-    } reject:reject];
-}
-
 RCT_EXPORT_METHOD(deleteComment:(double)chatId
                   messageId:(double)messageId
                   resolve:(RCTPromiseResolveBlock)resolve

@@ -190,15 +190,6 @@ declare module "react-native-tdlib" {
     text: string,
     replyToMessageId?: number,
   ): Promise<string>;
-  /**
-   * Position of a message inside a channel comment thread. Takes the same
-   * `chatId` / `messageThreadId` pair as `addChannelComment`.
-   */
-  export function getChannelCommentPosition(
-    chatId: number,
-    messageId: number,
-    messageThreadId: number,
-  ): Promise<TdChatMessagePositionResult>;
   export function deleteComment(chatId: number, messageId: number): Promise<boolean>;
 
   // ==================== Reactions ====================
@@ -289,7 +280,6 @@ declare module "react-native-tdlib" {
 
     addComment: typeof addComment;
     addChannelComment: typeof addChannelComment;
-    getChannelCommentPosition: typeof getChannelCommentPosition;
     deleteComment: typeof deleteComment;
 
     addMessageReaction: typeof addMessageReaction;

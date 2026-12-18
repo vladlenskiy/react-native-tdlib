@@ -71,7 +71,6 @@ interface UserDetails {
 |---|---|---|
 | `addComment` | `(chatId, threadId, replyToMessageId, text)` | `Promise<string>` — `threadId` is a forum topic id (`messageTopicForum`); pass `0` for no topic. |
 | `addChannelComment` | `(chatId, messageThreadId, text, replyToMessageId?)` | `Promise<string>` — comment under a channel post (`messageTopicThread`). See below. |
-| `getChannelCommentPosition` | `(chatId, messageId, messageThreadId)` | `Promise<{raw: string, count?: number}>` — position inside a channel comment thread. |
 | `deleteComment` | `(chatId, messageId)` | `Promise<boolean>` |
 
 Comments on a channel post live in the channel's linked discussion group,
@@ -85,7 +84,10 @@ await TdLib.addChannelComment(thread.chat_id, thread.message_thread_id, 'Nice po
 
 `addComment` and `getChatMessagePosition` send their `threadId` as a forum
 topic id, which TDLib defines as a 32-bit integer, so they cannot address a
-channel comment thread. Message thread ids are 53-bit.
+channel comment thread. Message thread ids are 53-bit. TDLib's
+`getChatMessagePosition` does not support message threads at all, so there is
+no position lookup for channel comments; page through
+`getMessageThreadHistory` instead.
 
 ## Reactions
 

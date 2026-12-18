@@ -66,7 +66,6 @@ export default {
       replyToMessageId ?? 0,
       text,
     ),
-  getChannelCommentPosition: TdLibModule.getChannelCommentPosition,
   deleteComment: TdLibModule.deleteComment,
 
   // Reactions

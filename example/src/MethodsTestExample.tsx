@@ -50,7 +50,6 @@ const safeMethods = [
   'getMessageThread',
   'getMessageThreadHistory',
   'getChatMessagePosition',
-  'getChannelCommentPosition',
   'getAddedReactions',
   'getUserProfile',
   'getUserFull',
@@ -275,52 +274,13 @@ const MethodsTestExample: React.FC = () => {
         }
         return TdLib.getChatMessagePosition(cid, mid, 0);
       });
-      let commentThread: {chatId: number; threadId: number} | null = null;
       await run('getMessageThread', async () => {
         const mid = discoveredRef.current.messageId;
         if (!mid) {
           throw new Error('no discovered messageId');
         }
-        const r = await TdLib.getMessageThread(cid, mid);
-        try {
-          const info = JSON.parse(r.raw);
-          if (info?.message_thread_id && info?.chat_id) {
-            commentThread = {
-              chatId: info.chat_id,
-              threadId: info.message_thread_id,
-            };
-          }
-        } catch {}
-        return r;
+        return TdLib.getMessageThread(cid, mid);
       });
-      const thread = commentThread as {chatId: number; threadId: number} | null;
-      if (thread) {
-        await run('getChannelCommentPosition', async () => {
-          const h = JSON.parse(
-            (await TdLib.getMessageThreadHistory(
-              cid,
-              discoveredRef.current.messageId ?? 0,
-              0,
-              0,
-              1,
-            )).raw,
-          );
-          const first = h?.messages?.[0]?.id;
-          if (!first) {
-            return 'thread has no comments';
-          }
-          return TdLib.getChannelCommentPosition(
-            thread.chatId,
-            first,
-            thread.threadId,
-          );
-        });
-      } else {
-        setResult('getChannelCommentPosition', {
-          status: 'skip',
-          message: 'no comment thread; use Channel comment button',
-        });
-      }
       await run('getMessageThreadHistory', async () => {
         const mid = discoveredRef.current.messageId;
         if (!mid) {
@@ -378,7 +338,6 @@ const MethodsTestExample: React.FC = () => {
         'getChatMessagePosition',
         'getMessageThread',
         'getMessageThreadHistory',
-        'getChannelCommentPosition',
         'getAddedReactions',
         'getChatMember',
         'getSupergroup',
@@ -529,9 +488,6 @@ const MethodsTestExample: React.FC = () => {
     });
     const t = target as {chatId: number; threadId: number; messageId?: number} | null;
     if (t?.messageId) {
-      await run('getChannelCommentPosition', () =>
-        TdLib.getChannelCommentPosition(t.chatId, t.messageId!, t.threadId),
-      );
       setSampleChatId(String(t.chatId));
       setSampleMessageId(String(t.messageId));
       appendLog('sample ids now point at the new comment (deleteComment removes it)');
