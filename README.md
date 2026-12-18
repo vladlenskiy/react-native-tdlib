@@ -53,7 +53,7 @@ npm install react-native-tdlib
 cd ios && pod install
 ```
 
-Requires React Native ≥ 0.60 (autolinking), iOS ≥ 12, Android `minSdk` ≥ 21.
+Requires React Native ≥ 0.76 with the New Architecture (the default since 0.76), iOS ≥ 15.1, Android `minSdk` ≥ 24. Apps on the old architecture can stay on 2.x; see [Migrating to 3.0](./docs/migrating-to-3.md).
 
 ## Hello, Telegram
 
@@ -112,6 +112,7 @@ _Using `react-native-tdlib` in production?_ Open a PR adding your project here, 
 - **[Cookbook →](./docs/cookbook.md)** — practical recipes (messages, reactions, files, options, typing).
 - **[Events →](./docs/events.md)** — `tdlib-update` stream, update types cheatsheet.
 - **[Platform Parity →](./docs/platform-parity.md)** — how iOS and Android stay in sync.
+- **[Migrating to 3.0 →](./docs/migrating-to-3.md)** — New Architecture only, what changes for apps on 2.x.
 
 ## Contributing
 
