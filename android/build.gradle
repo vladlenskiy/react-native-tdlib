@@ -1,4 +1,7 @@
 apply plugin: 'com.android.library'
+// Runs codegen on src/NativeTdLib.ts (codegenConfig in package.json) and
+// generates NativeTdLibSpec, the TurboModule base class of TdLibModule.
+apply plugin: 'com.facebook.react'
 
 // Use the SDK levels the app declares in its root build.gradle (React Native
 // and Expo templates both set them in `ext`), so the app does not need an
@@ -11,7 +14,7 @@ def safeExtGet(prop, fallback) {
 android {
     compileSdkVersion safeExtGet('compileSdkVersion', 36)
     defaultConfig {
-        minSdkVersion safeExtGet('minSdkVersion', 21)
+        minSdkVersion safeExtGet('minSdkVersion', 24)
         targetSdkVersion safeExtGet('targetSdkVersion', 36)
     }
 
@@ -23,6 +26,6 @@ android {
 }
 
 dependencies {
-    implementation 'com.facebook.react:react-native:+'
+    implementation 'com.facebook.react:react-android'
     implementation 'com.google.code.gson:gson:2.8.9'
 }

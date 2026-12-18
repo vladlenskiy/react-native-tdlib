@@ -19,6 +19,7 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "src/",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
@@ -61,7 +62,20 @@
   },
   "peerDependencies": {
     "react": "*",
-    "react-native": "*"
+    "react-native": ">=0.76"
+  },
+  "codegenConfig": {
+    "name": "RNTdLibSpec",
+    "type": "modules",
+    "jsSrcsDir": "src",
+    "android": {
+      "javaPackageName": "com.reactnativetdlib.tdlibclient"
+    },
+    "ios": {
+      "modulesProvider": {
+        "TdLibModule": "TdLibModule"
+      }
+    }
   },
   "scripts": {
     "test": "jest",

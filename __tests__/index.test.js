@@ -1,4 +1,4 @@
-// Mock react-native NativeModules before importing
+// Mock react-native TurboModuleRegistry before importing
 const mockMethods = {
   td_json_client_create: jest.fn(),
   td_json_client_execute: jest.fn(),
@@ -56,8 +56,8 @@ const mockMethods = {
 };
 
 jest.mock('react-native', () => ({
-  NativeModules: {
-    TdLibModule: mockMethods,
+  TurboModuleRegistry: {
+    get: (name) => (name === 'TdLibModule' ? mockMethods : null),
   },
 }));
 
@@ -181,17 +181,17 @@ describe('react-native-tdlib', () => {
   });
 });
 
-describe('react-native-tdlib (module not linked)', () => {
-  it('throws when TdLibModule is null', () => {
+describe('react-native-tdlib (module not found)', () => {
+  it('throws when the TurboModule is not registered', () => {
     jest.resetModules();
     jest.mock('react-native', () => ({
-      NativeModules: {
-        TdLibModule: null,
+      TurboModuleRegistry: {
+        get: () => null,
       },
     }));
 
     expect(() => require('../index')).toThrow(
-      'TdLibModule not linked. Make sure the library is properly installed.'
+      'TdLibModule not found. react-native-tdlib 3 needs the New Architecture'
     );
   });
 });

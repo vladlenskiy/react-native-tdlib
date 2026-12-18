@@ -58,7 +58,7 @@ export function Hero() {
             <span className="hidden sm:inline">·</span>
             <span>MIT</span>
             <span className="hidden sm:inline">·</span>
-            <span>RN ≥ 0.60</span>
+            <span>RN ≥ 0.76</span>
           </div>
         </div>
 

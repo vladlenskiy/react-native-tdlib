@@ -9,7 +9,7 @@ Pod::Spec.new do |s|
   s.homepage     = "https://github.com/vladlenskiy/react-native-tdlib"
   s.license      = { :type => "MIT" }
   s.author       = { "Vladlen Kaveev" => "vkaveev@outlook.com" }
-  s.platform     = :ios, "12.0"
+  s.platform     = :ios, "15.1"
   s.source       = { :path => "." }
   s.source_files = "ios/**/*.h", "ios/**/*.mm"
   s.public_header_files = "ios/**/*.h"
@@ -18,5 +18,7 @@ Pod::Spec.new do |s|
   s.pod_target_xcconfig = {
     "HEADER_SEARCH_PATHS" => "\"$(PODS_TARGET_SRCROOT)/ios/Libraries/tdjson/include\""
   }
-  s.dependency "React-Core"
+  # Adds React-Core, the codegen output (RNTdLibSpec) and the other
+  # TurboModule dependencies. Needs React Native 0.71 or newer.
+  install_modules_dependencies(s)
 end
