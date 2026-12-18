@@ -74,6 +74,7 @@ const destructiveMethods = [
   'addMessageReaction',
   'removeMessageReaction',
   'addComment',
+  'addChannelComment',
   'deleteComment',
   'deleteMessages',
   'joinChat',
@@ -91,6 +92,66 @@ const destructiveMethods = [
 
 const tdlibModule = NativeModules.TdLibModule;
 const eventEmitter = new NativeEventEmitter(tdlibModule);
+
+// sendMessage resolves with a message that is still being sent; its id is
+// temporary. The server id arrives in updateMessageSendSucceeded. Start
+// tracking before sending so an update that comes first is not missed.
+function trackSentMessages() {
+  const outcomes = new Map<number, {id?: number; error?: string}>();
+  const waiters = new Map<number, () => void>();
+  const sub = eventEmitter.addListener('tdlib-update', (e: any) => {
+    if (
+      e?.type !== 'updateMessageSendSucceeded' &&
+      e?.type !== 'updateMessageSendFailed'
+    ) {
+      return;
+    }
+    let u: any;
+    try {
+      u = JSON.parse(e.raw);
+    } catch {
+      return;
+    }
+    const oldId = u?.old_message_id;
+    if (typeof oldId !== 'number') {
+      return;
+    }
+    outcomes.set(
+      oldId,
+      e.type === 'updateMessageSendSucceeded'
+        ? {id: u?.message?.id}
+        : {error: u?.error?.message ?? 'message failed to send'},
+    );
+    waiters.get(oldId)?.();
+  });
+  const waitFor = (tempId: number, timeoutMs = 15000) =>
+    new Promise<number>((resolve, reject) => {
+      const settle = () => {
+        const o = outcomes.get(tempId);
+        if (!o) {
+          return false;
+        }
+        clearTimeout(timer);
+        waiters.delete(tempId);
+        if (o.id) {
+          resolve(o.id);
+        } else {
+          reject(new Error(o.error));
+        }
+        return true;
+      };
+      const timer = setTimeout(() => {
+        waiters.delete(tempId);
+        reject(new Error('message was not sent in time'));
+      }, timeoutMs);
+      if (!settle()) {
+        waiters.set(tempId, () => {
+          settle();
+        });
+      }
+    });
+  return {waitFor, stop: () => sub.remove()};
+}
 
 const MethodsTestExample: React.FC = () => {
   const [results, setResults] = useState<Record<string, TestResult>>(() => {
@@ -455,6 +516,52 @@ const MethodsTestExample: React.FC = () => {
     );
   }, [appendLog, run, sampleChatId]);
 
+  const runChannelComment = useCallback(async () => {
+    const channelId = Number(sampleChatId);
+    const postId = Number(sampleMessageId);
+    if (!channelId || !postId) {
+      appendLog('⚠ set sampleChatId (channel) + sampleMessageId (post) first');
+      return;
+    }
+    let target: {chatId: number; threadId: number; messageId?: number} | null =
+      null;
+    await run('addChannelComment', async () => {
+      const info = JSON.parse(
+        (await TdLib.getMessageThread(channelId, postId)).raw,
+      );
+      if (!info?.message_thread_id) {
+        throw new Error('post has no comment thread');
+      }
+      const tracker = trackSentMessages();
+      try {
+        const sent = JSON.parse(
+          await TdLib.addChannelComment(
+            info.chat_id,
+            info.message_thread_id,
+            'Test channel comment from example',
+          ),
+        );
+        const messageId = sent?.sending_state
+          ? await tracker.waitFor(sent.id)
+          : sent?.id;
+        target = {
+          chatId: info.chat_id,
+          threadId: info.message_thread_id,
+          messageId,
+        };
+        return {...sent, id: messageId};
+      } finally {
+        tracker.stop();
+      }
+    });
+    const t = target as {chatId: number; threadId: number; messageId?: number} | null;
+    if (t?.messageId) {
+      setSampleChatId(String(t.chatId));
+      setSampleMessageId(String(t.messageId));
+      appendLog('sample ids now point at the new comment (deleteComment removes it)');
+    }
+  }, [appendLog, run, sampleChatId, sampleMessageId]);
+
   const runDeleteComment = useCallback(async () => {
     const cid = Number(sampleChatId);
     const mid = Number(sampleMessageId);
@@ -573,6 +680,7 @@ const MethodsTestExample: React.FC = () => {
         <Button title="addMessageReaction" onPress={runAddReaction} />
         <Button title="removeMessageReaction" onPress={runRemoveReaction} />
         <Button title="addComment (no topic)" onPress={runAddComment} />
+        <Button title="Channel comment" onPress={runChannelComment} />
         <Button title="deleteComment" onPress={runDeleteComment} />
         <Button title="deleteMessages" onPress={runDeleteMessages} />
         <Button title="joinChat" onPress={runJoinChat} />

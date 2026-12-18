@@ -177,6 +177,19 @@ declare module "react-native-tdlib" {
     replyToMessageId: number,
     text: string,
   ): Promise<string>;
+  /**
+   * Posts a comment under a channel post (or a reply in a non-forum
+   * supergroup thread). `chatId` and `messageThreadId` are the `chat_id`
+   * and `message_thread_id` of the `messageThreadInfo` returned by
+   * `getMessageThread(channelChatId, postMessageId)`: the chat is the
+   * channel's linked discussion group, not the channel itself.
+   */
+  export function addChannelComment(
+    chatId: number,
+    messageThreadId: number,
+    text: string,
+    replyToMessageId?: number,
+  ): Promise<string>;
   export function deleteComment(chatId: number, messageId: number): Promise<boolean>;
 
   // ==================== Reactions ====================
@@ -266,6 +279,7 @@ declare module "react-native-tdlib" {
     deleteMessages: typeof deleteMessages;
 
     addComment: typeof addComment;
+    addChannelComment: typeof addChannelComment;
     deleteComment: typeof deleteComment;
 
     addMessageReaction: typeof addMessageReaction;

@@ -35,6 +35,7 @@ const mockMethods = {
   getMessageThreadHistory: jest.fn(),
   deleteMessages: jest.fn(),
   addComment: jest.fn(),
+  addChannelComment: jest.fn(),
   deleteComment: jest.fn(),
   addMessageReaction: jest.fn(),
   removeMessageReaction: jest.fn(),
@@ -86,8 +87,8 @@ describe('react-native-tdlib', () => {
   });
 
   describe('method count', () => {
-    it('exports exactly 53 methods', () => {
-      expect(Object.keys(TdLib)).toHaveLength(53);
+    it('exports exactly 54 methods', () => {
+      expect(Object.keys(TdLib)).toHaveLength(54);
     });
   });
 
@@ -177,6 +178,26 @@ describe('react-native-tdlib', () => {
     it('delegates deleteMessages with explicit revoke flag', () => {
       TdLib.deleteMessages(12345, [111], false);
       expect(mockMethods.deleteMessages).toHaveBeenCalledWith(12345, [111], false);
+    });
+
+    it('delegates addChannelComment with replyToMessageId defaulting to 0', () => {
+      TdLib.addChannelComment(-1001234567890, 4294967296, 'Nice post');
+      expect(mockMethods.addChannelComment).toHaveBeenCalledWith(
+        -1001234567890,
+        4294967296,
+        0,
+        'Nice post',
+      );
+    });
+
+    it('delegates addChannelComment with replyToMessageId', () => {
+      TdLib.addChannelComment(-1001234567890, 4294967296, 'Agreed', 777);
+      expect(mockMethods.addChannelComment).toHaveBeenCalledWith(
+        -1001234567890,
+        4294967296,
+        777,
+        'Agreed',
+      );
     });
   });
 });
