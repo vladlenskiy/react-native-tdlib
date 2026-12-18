@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.0.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v2.5.0...v3.0.0) (2026-12-18)
+
+### ⚠ BREAKING CHANGES
+
+* the library now needs React Native 0.76+ with the New
+  Architecture turned on. Apps on the old architecture can stay on 2.x.
+
+  Refs RNTD-15, RNTD-16, RNTD-17
+
+### Features
+
+* add addChannelComment and getChannelCommentPosition ([8b478b1](https://github.com/vladlenskiy/react-native-tdlib/commit/8b478b11a9edb48953603620b6a250b57d49cee5))
+* make TdLibModule a TurboModule (New Architecture only) ([89994d9](https://github.com/vladlenskiy/react-native-tdlib/commit/89994d99e5fa2a85123c9d8f8a68dfbb95f5b564))
+
+### Bug Fixes
+
+* drop getChannelCommentPosition ([9b60544](https://github.com/vladlenskiy/react-native-tdlib/commit/9b60544efe064e8690da2494306767d7b7ab3fe4))
+* **example:** keep the server id of a sent channel comment ([af5a99e](https://github.com/vladlenskiy/react-native-tdlib/commit/af5a99ec8e81a0045b4ab27ee8d6f9c4f21fb71b))
+
 ## [2.5.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v2.4.0...v2.5.0) (2026-12-15)
 
 ### Features
