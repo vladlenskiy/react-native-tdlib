@@ -6,6 +6,9 @@
 
 // Request timeout — reject promises that don't get a TDLib response.
 static const NSTimeInterval kTdLibRequestTimeoutSeconds = 60.0;
+// Passed as the timeout for requests TDLib may legitimately hold for a long
+// time, such as a synchronous downloadFile of a large file.
+static const NSTimeInterval kTdLibNoTimeout = 0;
 
 // TDLib lets only one client open a database directory. A JS reload creates a
 // new module instance while the old instance's client still holds td.binlog.
@@ -43,10 +46,81 @@ static void TdLibAwaitClosingClients(void) {
     }
 }
 
-static BOOL TdLibIsClosedUpdate(NSDictionary *response) {
-    if (![response[@"@type"] isEqualToString:@"updateAuthorizationState"]) return NO;
+static NSString *TdLibAuthorizationStateType(NSDictionary *response) {
+    if (![response[@"@type"] isEqual:@"updateAuthorizationState"]) return nil;
     NSDictionary *authState = response[@"authorization_state"];
-    return [authState[@"@type"] isEqualToString:@"authorizationStateClosed"];
+    if (![authState isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *type = authState[@"@type"];
+    return [type isKindOfClass:[NSString class]] ? type : nil;
+}
+
+static BOOL TdLibIsClosedUpdate(NSDictionary *response) {
+    return [TdLibAuthorizationStateType(response) isEqualToString:@"authorizationStateClosed"];
+}
+
+// TDLib always ends in authorizationStateClosed after these states, so the
+// client can no longer be used once one of them is seen.
+static BOOL TdLibIsClosingState(NSString *state) {
+    return [state isEqualToString:@"authorizationStateLoggingOut"] ||
+           [state isEqualToString:@"authorizationStateClosing"] ||
+           [state isEqualToString:@"authorizationStateClosed"];
+}
+
+static NSDictionary *TdLibParseJSON(NSString *json) {
+    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return nil;
+    id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [object isKindOfClass:[NSDictionary class]] ? object : nil;
+}
+
+// Rejects with TDLib's numeric error code as a string and TDLib's message,
+// the same way on every path, when the response is a TDLib error.
+static BOOL TdLibRejectIfError(NSDictionary *response, RCTPromiseRejectBlock reject) {
+    if (![response[@"@type"] isEqual:@"error"]) return NO;
+    NSString *message = [response[@"message"] isKindOfClass:[NSString class]] ? response[@"message"] : @"Unknown TDLib error";
+    NSString *code = [NSString stringWithFormat:@"%@", response[@"code"] ?: @"0"];
+    if (reject) reject(code, message, nil);
+    return YES;
+}
+
+// JS null/undefined arrive as nil or NSNull, and a nil value in an
+// NSDictionary literal throws. These return nil for anything unusable.
+static NSString *TdLibString(id value) {
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+static NSString *TdLibNonEmptyString(id value) {
+    NSString *string = TdLibString(value);
+    return string.length > 0 ? string : nil;
+}
+
+// Same rule as Android's isBlank: whitespace-only counts as missing. The
+// string itself is returned untrimmed.
+static NSString *TdLibNonBlankString(id value) {
+    NSString *string = TdLibString(value);
+    NSString *trimmed = [string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return trimmed.length > 0 ? string : nil;
+}
+
+// Removes the @extra this module added to a request from TDLib's reply, so
+// results look the same as on Android. TDLib appends @extra as the last field.
+static NSString *TdLibStripExtra(NSString *json, NSString *extra) {
+    NSString *field = [NSString stringWithFormat:@"\"@extra\":\"%@\"", extra];
+    NSRange range = [json rangeOfString:[@"," stringByAppendingString:field] options:NSBackwardsSearch];
+    if (range.location == NSNotFound) {
+        range = [json rangeOfString:[field stringByAppendingString:@","]];
+    }
+    if (range.location == NSNotFound) {
+        range = [json rangeOfString:field];
+    }
+    return range.location == NSNotFound ? json : [json stringByReplacingCharactersInRange:range withString:@""];
+}
+
+// Passed to -destroyClientForGeneration: to tear down whatever client exists.
+static const NSUInteger kTdLibAnyGeneration = NSUIntegerMax;
+
+static void TdLibRejectInvalidInput(RCTPromiseRejectBlock reject, NSString *message) {
+    reject(@"INVALID_INPUT", message, nil);
 }
 
 // TdLibModule is a TurboModule (New Architecture only from 3.0.0 on). The
@@ -66,6 +140,15 @@ static BOOL TdLibIsClosedUpdate(NSDictionary *response) {
     BOOL _receiveLoopRunning;  // written under _clientLock
     BOOL _invalidated;         // written under _clientLock
     dispatch_group_t _closingGroup;  // guarded by _clientLock; set while the client is registered as closing
+    // Guarded by _clientLock. Bumped for every new client so a receive loop
+    // or a callback that belongs to an older client cannot act on a newer one.
+    NSUInteger _clientGeneration;
+    BOOL _clientStarted;  // guarded by _clientLock; setTdlibParameters succeeded for this client
+    // Guarded by _clientLock. Non-nil while a startTdLib is in flight; later
+    // startTdLib calls wait for the same result.
+    NSMutableArray<RCTPromiseResolveBlock> *_startResolvers;
+    NSMutableArray<RCTPromiseRejectBlock> *_startRejectors;
+    NSUInteger _startGeneration;
     NSMutableDictionary<NSString *, RCTPromiseResolveBlock> *_pendingResolvers;
     NSMutableDictionary<NSString *, RCTPromiseRejectBlock> *_pendingRejectors;
     NSMutableDictionary<NSString *, NSDate *> *_pendingDeadlines;
@@ -97,20 +180,43 @@ RCT_EXPORT_MODULE();
     return NO;
 }
 
+- (void)destroyClient {
+    [self destroyClientForGeneration:kTdLibAnyGeneration];
+}
+
 // The only place that tears the client down. Detaching it, stopping the
 // receive loop and taking the closing group happen under _clientLock, the same
 // lock -invalidate holds, so -invalidate never sends to a destroyed client and
-// every closing group is left exactly once.
-- (void)destroyClient {
-    // Lock order everywhere: _receiveLock, then _clientLock. Holding
-    // _receiveLock means no td_json_client_receive is using the client.
+// every closing group is left exactly once. Does nothing when `generation`
+// is not the current client, so a late caller cannot tear down a newer
+// client. Pending requests are rejected CLIENT_CLOSED. Returns YES if a client
+// was destroyed.
+- (BOOL)destroyClientForGeneration:(NSUInteger)generation {
+    // Lock order everywhere: _receiveLock, then _clientLock, then
+    // _promiseLock. Holding _receiveLock means no td_json_client_receive is
+    // using the client.
     [_receiveLock lock];
     [_clientLock lock];
+    if (generation != kTdLibAnyGeneration && _clientGeneration != generation) {
+        [_clientLock unlock];
+        [_receiveLock unlock];
+        return NO;
+    }
     void *c = _client;
     _client = NULL;
     _receiveLoopRunning = NO;
+    _clientStarted = NO;
     dispatch_group_t closingGroup = _closingGroup;
     _closingGroup = nil;
+    // Take the pending promises while _clientLock is held. A request for the
+    // next client registers only once that client exists, so none of its
+    // promises can be in this set.
+    [_promiseLock lock];
+    NSArray<RCTPromiseRejectBlock> *rejectors = [_pendingRejectors allValues];
+    [_pendingResolvers removeAllObjects];
+    [_pendingRejectors removeAllObjects];
+    [_pendingDeadlines removeAllObjects];
+    [_promiseLock unlock];
     [_clientLock unlock];
     if (c) {
         td_json_client_destroy(c);
@@ -123,6 +229,65 @@ RCT_EXPORT_MODULE();
             [closing removeObject:closingGroup];
         }
     }
+    for (RCTPromiseRejectBlock reject in rejectors) {
+        reject(@"CLIENT_CLOSED", @"TDLib client was closed", nil);
+    }
+    return c != NULL;
+}
+
+// Registers the current client as closing, so new clients (startTdLib,
+// td_json_client_create) wait until -destroyClient runs for it. Call with
+// _clientLock held. Safe to call more than once.
+- (void)markClientClosingLocked {
+    if (_client == NULL || _closingGroup != nil) return;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_enter(group);
+    _closingGroup = group;
+    NSMutableSet<dispatch_group_t> *closing = TdLibClosingClients();
+    @synchronized (closing) {
+        [closing addObject:group];
+    }
+}
+
+- (void)markClientClosing:(NSUInteger)generation {
+    [_clientLock lock];
+    if (_clientGeneration == generation) {
+        [self markClientClosingLocked];
+    }
+    [_clientLock unlock];
+}
+
+- (NSUInteger)currentClientGeneration {
+    [_clientLock lock];
+    NSUInteger generation = _clientGeneration;
+    [_clientLock unlock];
+    return generation;
+}
+
+// Waits for closing clients (a reload, logOut or destroy) before a new client
+// is made, and returns with _clientLock held and no closing client in this
+// module. If this module's client is still closing after the wait, it is
+// destroyed here; td_json_client_destroy returns once TDLib has closed it.
+- (void)lockClientAfterClosing {
+    while (YES) {
+        TdLibAwaitClosingClients();
+        [_clientLock lock];
+        if (_client == NULL || _closingGroup == nil) return;
+        dispatch_group_t group = _closingGroup;
+        NSUInteger generation = _clientGeneration;
+        [_clientLock unlock];
+        // TdLibAwaitClosingClients forgets a group once its wait ends. A group
+        // it still holds was registered after its snapshot (e.g. a remote
+        // logout just now), so wait for it on the next pass.
+        NSMutableSet<dispatch_group_t> *closing = TdLibClosingClients();
+        BOOL notWaitedFor;
+        @synchronized (closing) {
+            notWaitedFor = [closing containsObject:group];
+        }
+        if (notWaitedFor) continue;
+        // The wait for this client timed out: give up on it.
+        [self destroyClientForGeneration:generation];
+    }
 }
 
 - (void)invalidate {
@@ -130,13 +295,7 @@ RCT_EXPORT_MODULE();
     _invalidated = YES;
     void *c = _client;
     if (c != NULL && _closingGroup == nil) {
-        dispatch_group_t group = dispatch_group_create();
-        dispatch_group_enter(group);
-        _closingGroup = group;
-        NSMutableSet<dispatch_group_t> *closing = TdLibClosingClients();
-        @synchronized (closing) {
-            [closing addObject:group];
-        }
+        [self markClientClosingLocked];
         td_json_client_send(c, "{\"@type\":\"close\"}");
         // The loop calls -destroyClient on authorizationStateClosed. Start it
         // if only the low-level API was used; _receiveLock keeps it from
@@ -171,19 +330,23 @@ RCT_EXPORT_MODULE();
 // held, right after the client is set, so -invalidate always sees a client
 // together with the loop state that belongs to it.
 - (void)ensureReceiveLoopLocked {
-    if (_receiveLoopRunning) return;
+    if (_receiveLoopRunning || _client == NULL) return;
     _receiveLoopRunning = YES;
+    // The loop serves only this client. After -destroyClient a new client gets
+    // its own loop, and this one must not keep reading from it.
+    NSUInteger generation = _clientGeneration;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDate *nextReap = [NSDate dateWithTimeIntervalSinceNow:5.0];
-        while (self->_receiveLoopRunning) {
+        while (YES) {
             // The returned buffer is only valid until the next receive call,
             // so copy it before releasing _receiveLock.
             [self->_receiveLock lock];
             [self->_clientLock lock];
             void *c = self->_client;
+            BOOL current = c != NULL && self->_receiveLoopRunning && self->_clientGeneration == generation;
             [self->_clientLock unlock];
-            if (c == NULL) {
+            if (!current) {
                 [self->_receiveLock unlock];
                 break;
             }
@@ -199,35 +362,22 @@ RCT_EXPORT_MODULE();
 
             if (responseString == nil) continue;
 
-            NSData *data = [responseString dataUsingEncoding:NSUTF8StringEncoding];
-            NSDictionary *responseDict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSDictionary *responseDict = TdLibParseJSON(responseString);
             if (!responseDict) continue;
 
-            NSString *extra = responseDict[@"@extra"];
-            NSString *type = responseDict[@"@type"] ?: @"unknown";
+            NSString *type = TdLibString(responseDict[@"@type"]) ?: @"unknown";
 
-            // Dispatch to pending promise if @extra is present
-            if (extra) {
-                [self->_promiseLock lock];
-                RCTPromiseResolveBlock resolve = self->_pendingResolvers[extra];
-                RCTPromiseRejectBlock reject = self->_pendingRejectors[extra];
-                [self->_pendingResolvers removeObjectForKey:extra];
-                [self->_pendingRejectors removeObjectForKey:extra];
-                [self->_pendingDeadlines removeObjectForKey:extra];
-                [self->_promiseLock unlock];
+            // A reply to a request: settle its promise. A reply with an
+            // @extra of the caller's own (td_json_client_send) is not emitted.
+            [self settlePendingRequest:responseDict raw:responseString];
+            if (responseDict[@"@extra"]) continue;
 
-                if (resolve) {
-                    if ([type isEqualToString:@"error"]) {
-                        NSString *errorMsg = responseDict[@"message"] ?: @"Unknown TDLib error";
-                        NSString *errorCode = [NSString stringWithFormat:@"%@", responseDict[@"code"] ?: @"0"];
-                        if (reject) {
-                            reject(errorCode, errorMsg, nil);
-                        }
-                    } else {
-                        resolve(responseString);
-                    }
-                }
-                continue;
+            // A logOut, destroy or close (ours, a raw request or a remote
+            // session termination) ends this client. Mark it closing before
+            // JS sees the update, so a startTdLib waits for Closed.
+            NSString *authState = TdLibAuthorizationStateType(responseDict);
+            if (TdLibIsClosingState(authState)) {
+                [self markClientClosing:generation];
             }
 
             // Emit update events — always try; RCTEventEmitter drops if nobody
@@ -243,15 +393,33 @@ RCT_EXPORT_MODULE();
             }
 
             // If TDLib closed (after logOut/destroy), tear down the client so the
-            // next startTdLib can create a fresh one.
+            // next startTdLib can create a fresh one. Only this loop's client:
+            // a forced teardown may already have replaced it with a new one.
             if (TdLibIsClosedUpdate(responseDict)) {
-                [self destroyClient];
-                [self rejectAllPending:@"CLIENT_CLOSED"
-                               message:@"TDLib client was closed"];
+                [self destroyClientForGeneration:generation];
                 break;
             }
         }
     });
+}
+
+// Settles the promise of a request this module sent, if `response` is its
+// reply. Returns NO for updates and for replies to td_json_client_send.
+- (BOOL)settlePendingRequest:(NSDictionary *)response raw:(NSString *)responseString {
+    NSString *extra = TdLibString(response[@"@extra"]);
+    if (!extra) return NO;
+    [_promiseLock lock];
+    RCTPromiseResolveBlock resolve = _pendingResolvers[extra];
+    RCTPromiseRejectBlock reject = _pendingRejectors[extra];
+    [_pendingResolvers removeObjectForKey:extra];
+    [_pendingRejectors removeObjectForKey:extra];
+    [_pendingDeadlines removeObjectForKey:extra];
+    [_promiseLock unlock];
+    if (!resolve) return NO;
+    if (!TdLibRejectIfError(response, reject)) {
+        resolve(TdLibStripExtra(responseString, extra));
+    }
+    return YES;
 }
 
 - (void)reapTimedOutRequests {
@@ -281,19 +449,20 @@ RCT_EXPORT_MODULE();
     }
 }
 
-- (void)rejectAllPending:(NSString *)code message:(NSString *)message {
-    [_promiseLock lock];
-    NSArray<RCTPromiseRejectBlock> *rejectors = [_pendingRejectors allValues];
-    [_pendingResolvers removeAllObjects];
-    [_pendingRejectors removeAllObjects];
-    [_pendingDeadlines removeAllObjects];
-    [_promiseLock unlock];
-    for (RCTPromiseRejectBlock reject in rejectors) {
-        reject(code, message, nil);
-    }
-}
-
 // ==================== Request Helpers ====================
+
+// Every method that needs a client checks for it before its arguments, as
+// Android's requireClient does, so both platforms reject with the same code.
+// sendTdLibRequest checks again for a client that goes away meanwhile.
+- (BOOL)rejectIfNoClient:(RCTPromiseRejectBlock)reject {
+    [_clientLock lock];
+    BOOL hasClient = _client != NULL;
+    [_clientLock unlock];
+    if (!hasClient) {
+        reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client is not initialized", nil);
+    }
+    return !hasClient;
+}
 
 - (NSString *)nextRequestId {
     [_promiseLock lock];
@@ -308,39 +477,58 @@ RCT_EXPORT_MODULE();
 - (void)sendTdLibRequest:(NSDictionary *)request
                  resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject {
-    [_clientLock lock];
-    void *c = _client;
-    [_clientLock unlock];
-    if (c == NULL) {
-        reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client is not initialized", nil);
-        return;
-    }
+    [self sendTdLibRequest:request timeout:kTdLibRequestTimeoutSeconds resolve:resolve reject:reject];
+}
 
+/**
+ * Same as above with an explicit timeout; kTdLibNoTimeout waits for TDLib
+ * however long it takes.
+ */
+- (void)sendTdLibRequest:(NSDictionary *)request
+                 timeout:(NSTimeInterval)timeout
+                 resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject {
     NSString *reqId = [self nextRequestId];
-
-    [_promiseLock lock];
-    _pendingResolvers[reqId] = resolve;
-    _pendingRejectors[reqId] = reject;
-    _pendingDeadlines[reqId] = [NSDate dateWithTimeIntervalSinceNow:kTdLibRequestTimeoutSeconds];
-    [_promiseLock unlock];
 
     NSMutableDictionary *requestWithExtra = [request mutableCopy];
     requestWithExtra[@"@extra"] = reqId;
 
+    // dataWithJSONObject throws instead of failing on objects JSON cannot hold.
+    if (![NSJSONSerialization isValidJSONObject:requestWithExtra]) {
+        reject(@"JSON_ERROR", @"Request cannot be serialized to JSON", nil);
+        return;
+    }
     NSError *error = nil;
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:requestWithExtra options:0 error:&error];
-    if (error) {
-        [_promiseLock lock];
-        [_pendingResolvers removeObjectForKey:reqId];
-        [_pendingRejectors removeObjectForKey:reqId];
-        [_pendingDeadlines removeObjectForKey:reqId];
-        [_promiseLock unlock];
-        reject(@"JSON_ERROR", error.localizedDescription, nil);
+    if (!jsonData) {
+        reject(@"JSON_ERROR", error.localizedDescription ?: @"Request cannot be serialized to JSON", nil);
+        return;
+    }
+    NSString *jsonString = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+
+    // Send under _clientLock: -destroyClient detaches the client under the same
+    // lock before destroying it, so the pointer stays valid for this send.
+    [_clientLock lock];
+    void *c = _client;
+    if (c == NULL) {
+        [_clientLock unlock];
+        reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client is not initialized", nil);
         return;
     }
 
-    NSString *jsonString = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    [_promiseLock lock];
+    _pendingResolvers[reqId] = resolve;
+    _pendingRejectors[reqId] = reject;
+    if (timeout > 0) {
+        _pendingDeadlines[reqId] = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    }
+    [_promiseLock unlock];
+
     td_json_client_send(c, [jsonString UTF8String]);
+    // A client made by td_json_client_create has no receive loop yet. Without
+    // one this promise would never settle or time out.
+    [self ensureReceiveLoopLocked];
+    [_clientLock unlock];
 }
 
 /**
@@ -350,17 +538,194 @@ RCT_EXPORT_MODULE();
 - (void)sendTdLibRequestWithRawResult:(NSDictionary *)request
                               resolve:(RCTPromiseResolveBlock)resolve
                                reject:(RCTPromiseRejectBlock)reject {
-    [self sendTdLibRequest:request resolve:^(id result) {
+    [self sendTdLibRequestWithRawResult:request timeout:kTdLibRequestTimeoutSeconds resolve:resolve reject:reject];
+}
+
+- (void)sendTdLibRequestWithRawResult:(NSDictionary *)request
+                              timeout:(NSTimeInterval)timeout
+                              resolve:(RCTPromiseResolveBlock)resolve
+                               reject:(RCTPromiseRejectBlock)reject {
+    [self sendTdLibRequest:request timeout:timeout resolve:^(id result) {
         resolve(@{@"raw": result ?: @""});
     } reject:reject];
+}
+
+// ==================== startTdLib State ====================
+
+// Creates or takes over a client and sets its parameters, settling every
+// promise in `resolvers`/`rejectors` with the result. Blocks while an earlier
+// client is closing, so it must not run on the receive loop's thread.
+- (void)beginStart:(NSDictionary *)params
+         resolvers:(NSArray<RCTPromiseResolveBlock> *)resolvers
+         rejectors:(NSArray<RCTPromiseRejectBlock> *)rejectors {
+    NSUInteger generation = 0;
+    @try {
+        // TDLib logs only fatal errors, as on Android. The setting is global
+        // and synchronous, so it also covers a client that is taken over.
+        td_json_client_execute(NULL, "{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":0}");
+
+        // A client that is logging out or being destroyed cannot be reused:
+        // wait until it has closed, then start a new one.
+        [self lockClientAfterClosing];
+        if (_invalidated) {
+            [_clientLock unlock];
+            for (RCTPromiseRejectBlock reject in rejectors) {
+                reject(@"MODULE_INVALIDATED", @"The React Native runtime that owns this module was reloaded or destroyed", nil);
+            }
+            return;
+        }
+        if (_client != NULL && _clientStarted) {
+            [_clientLock unlock];
+            for (RCTPromiseResolveBlock resolve in resolvers) {
+                resolve(@"TDLib already started");
+            }
+            return;
+        }
+        NSArray<RCTPromiseRejectBlock> *stale = nil;
+        if (_startResolvers) {
+            if (_client != NULL && _startGeneration == _clientGeneration) {
+                // setTdlibParameters is already in flight; share its result.
+                [_startResolvers addObjectsFromArray:resolvers];
+                [_startRejectors addObjectsFromArray:rejectors];
+                [_clientLock unlock];
+                return;
+            }
+            // That start's client is already gone and its failure has not
+            // been reported yet. Settle it here and start a new client.
+            stale = _startRejectors;
+            _startResolvers = nil;
+            _startRejectors = nil;
+        }
+        // A client from td_json_client_create is taken over, not replaced.
+        BOOL adopt = _client != NULL;
+        if (!adopt) {
+            _client = td_json_client_create();
+            _clientGeneration++;
+            _clientStarted = NO;
+        }
+        generation = _clientGeneration;
+        _startGeneration = generation;
+        _startResolvers = [resolvers mutableCopy];
+        _startRejectors = [rejectors mutableCopy];
+        [self ensureReceiveLoopLocked];
+        [_clientLock unlock];
+
+        for (RCTPromiseRejectBlock reject in stale) {
+            reject(@"CLIENT_CLOSED", @"TDLib client was closed", nil);
+        }
+        if (adopt) {
+            [self adoptClient:generation params:params];
+        } else {
+            [self sendTdlibParameters:params generation:generation];
+        }
+    } @catch (NSException *exception) {
+        if (generation != 0) {
+            [self failStart:generation code:@"TDLIB_START_ERROR" message:exception.reason destroy:YES];
+        } else {
+            for (RCTPromiseRejectBlock reject in rejectors) {
+                reject(@"TDLIB_START_ERROR", exception.reason, nil);
+            }
+        }
+    }
+}
+
+- (void)sendTdlibParameters:(NSDictionary *)params generation:(NSUInteger)generation {
+    [self sendTdLibRequest:params resolve:^(id result) {
+        [self finishStart:generation message:@"TDLib service started successfully"];
+    } reject:^(NSString *code, NSString *message, NSError *error) {
+        [self failStart:generation code:code message:message destroy:YES];
+    }];
+}
+
+// A client from td_json_client_create may already have parameters (sent with
+// td_json_client_send). Send them only while TDLib still waits for them.
+- (void)adoptClient:(NSUInteger)generation params:(NSDictionary *)params {
+    [self sendTdLibRequest:@{@"@type": @"getAuthorizationState"} resolve:^(id result) {
+        NSString *state = TdLibString(TdLibParseJSON(result)[@"@type"]);
+        if ([state isEqualToString:@"authorizationStateWaitTdlibParameters"]) {
+            [self sendTdlibParameters:params generation:generation];
+        } else if (TdLibIsClosingState(state)) {
+            // The caller's client is logging out or closing. Wait for it to
+            // close, then start a new client for the same promises. This runs
+            // on the receive loop, which has to stay free to see Closed.
+            [self markClientClosing:generation];
+            NSArray<RCTPromiseResolveBlock> *resolvers = nil;
+            NSArray<RCTPromiseRejectBlock> *rejectors = nil;
+            [self->_clientLock lock];
+            if (self->_startResolvers && self->_startGeneration == generation) {
+                resolvers = self->_startResolvers;
+                rejectors = self->_startRejectors;
+                self->_startResolvers = nil;
+                self->_startRejectors = nil;
+            }
+            [self->_clientLock unlock];
+            if (resolvers) {
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                    [self beginStart:params resolvers:resolvers rejectors:rejectors];
+                });
+            }
+        } else {
+            [self finishStart:generation message:@"TDLib already started"];
+        }
+    } reject:^(NSString *code, NSString *message, NSError *error) {
+        // No answer (a timeout, or the client went away). The client belongs
+        // to the caller, who may already be using it: keep it.
+        [self failStart:generation code:code message:message destroy:NO];
+    }];
+}
+
+- (void)finishStart:(NSUInteger)generation message:(NSString *)message {
+    [_clientLock lock];
+    if (_client != NULL && _clientGeneration == generation) {
+        _clientStarted = YES;
+    }
+    NSArray<RCTPromiseResolveBlock> *resolvers = nil;
+    if (_startResolvers && _startGeneration == generation) {
+        resolvers = _startResolvers;
+        _startResolvers = nil;
+        _startRejectors = nil;
+    }
+    [_clientLock unlock];
+    for (RCTPromiseResolveBlock resolve in resolvers) {
+        resolve(message);
+    }
+}
+
+// The start failed (bad parameters, a TDLib error, a timeout). With `destroy`,
+// close the half-initialized client so the next startTdLib creates a fresh one
+// and sends setTdlibParameters again.
+- (void)failStart:(NSUInteger)generation
+             code:(NSString *)code
+          message:(NSString *)message
+          destroy:(BOOL)destroy {
+    [_clientLock lock];
+    NSArray<RCTPromiseRejectBlock> *rejectors = nil;
+    if (_startRejectors && _startGeneration == generation) {
+        rejectors = _startRejectors;
+        _startResolvers = nil;
+        _startRejectors = nil;
+    }
+    BOOL current = destroy && _client != NULL && _clientGeneration == generation && !_clientStarted;
+    if (current) {
+        // A startTdLib that runs before the teardown below sees a closing
+        // client and waits for it.
+        [self markClientClosingLocked];
+    }
+    [_clientLock unlock];
+    if (current) {
+        [self destroyClientForGeneration:generation];
+    }
+    // Reject only after the teardown, so a retry from JS cannot see the old client.
+    for (RCTPromiseRejectBlock reject in rejectors) {
+        reject(code ?: @"TDLIB_START_ERROR", message ?: @"TDLib failed to start", nil);
+    }
 }
 
 // ==================== Base API Methods ====================
 
 RCT_EXPORT_METHOD(td_json_client_create:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject) {
     @try {
-        TdLibAwaitClosingClients();
-        [_clientLock lock];
+        [self lockClientAfterClosing];
         if (_invalidated) {
             [_clientLock unlock];
             reject(@"MODULE_INVALIDATED", @"The React Native runtime that owns this module was reloaded or destroyed", nil);
@@ -368,6 +733,8 @@ RCT_EXPORT_METHOD(td_json_client_create:(RCTPromiseResolveBlock)resolve reject:(
         }
         if (_client == NULL) {
             _client = td_json_client_create();
+            _clientGeneration++;
+            _clientStarted = NO;
         }
         [_clientLock unlock];
         resolve(@"TDLib client created");
@@ -376,33 +743,50 @@ RCT_EXPORT_METHOD(td_json_client_create:(RCTPromiseResolveBlock)resolve reject:(
     }
 }
 
+// Runs a synchronous TDLib request and settles the promise with its result.
+// TDLib's execute is static, so it gets NULL rather than a client pointer
+// that another thread may be destroying.
+- (void)executeTdLibRequest:(NSDictionary *)request
+                  errorCode:(NSString *)errorCode
+                    resolve:(RCTPromiseResolveBlock)resolve
+                     reject:(RCTPromiseRejectBlock)reject {
+    if (![NSJSONSerialization isValidJSONObject:request]) {
+        reject(@"JSON_SERIALIZATION_ERROR", @"Request cannot be serialized to JSON", nil);
+        return;
+    }
+    NSError *error = nil;
+    NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:&error];
+    if (!requestData) {
+        reject(@"JSON_SERIALIZATION_ERROR", error.localizedDescription ?: @"Request cannot be serialized to JSON", nil);
+        return;
+    }
+
+    NSString *requestString = [[NSString alloc] initWithData:requestData encoding:NSUTF8StringEncoding];
+    const char *response = td_json_client_execute(NULL, [requestString UTF8String]);
+    NSString *responseString = response ? [NSString stringWithUTF8String:response] : nil;
+
+    if (responseString == nil) {
+        reject(errorCode, @"No response from TDLib", nil);
+        return;
+    }
+    // TDLib answers an unsupported or invalid request with an error object;
+    // reject it like every asynchronous request does.
+    if (!TdLibRejectIfError(TdLibParseJSON(responseString), reject)) {
+        resolve(responseString);
+    }
+}
+
 RCT_EXPORT_METHOD(td_json_client_execute:(NSDictionary *)request
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
     @try {
-        [_clientLock lock];
-        void *c = _client;
-        [_clientLock unlock];
-        if (c == NULL) {
-            reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client is not initialized", nil);
+        if ([self rejectIfNoClient:reject]) return;
+        if (![request isKindOfClass:[NSDictionary class]]) {
+            TdLibRejectInvalidInput(reject, @"request must be an object");
             return;
         }
 
-        NSError *error = nil;
-        NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:&error];
-        if (error) {
-            reject(@"JSON_SERIALIZATION_ERROR", error.localizedDescription, nil);
-            return;
-        }
-
-        NSString *requestString = [[NSString alloc] initWithData:requestData encoding:NSUTF8StringEncoding];
-        const char *response = td_json_client_execute(c, [requestString UTF8String]);
-
-        if (response != NULL) {
-            resolve([NSString stringWithUTF8String:response]);
-        } else {
-            reject(@"EXECUTE_ERROR", @"No response from TDLib", nil);
-        }
+        [self executeTdLibRequest:request errorCode:@"EXECUTE_ERROR" resolve:resolve reject:reject];
     } @catch (NSException *exception) {
         reject(@"EXECUTE_EXCEPTION", exception.reason, nil);
     }
@@ -412,26 +796,12 @@ RCT_EXPORT_METHOD(getTextEntities:(NSString *)text
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
     @try {
+        // Missing text is treated as empty text (no entities), as on Android.
         NSDictionary *request = @{
             @"@type": @"getTextEntities",
-            @"text": text ?: @""
+            @"text": TdLibString(text) ?: @""
         };
-
-        NSError *error = nil;
-        NSData *requestData = [NSJSONSerialization dataWithJSONObject:request options:0 error:&error];
-        if (error) {
-            reject(@"JSON_SERIALIZATION_ERROR", error.localizedDescription, nil);
-            return;
-        }
-
-        NSString *requestString = [[NSString alloc] initWithData:requestData encoding:NSUTF8StringEncoding];
-        const char *response = td_json_client_execute(NULL, [requestString UTF8String]);
-
-        if (response != NULL) {
-            resolve([NSString stringWithUTF8String:response]);
-        } else {
-            reject(@"GET_TEXT_ENTITIES_ERROR", @"No response from TDLib", nil);
-        }
+        [self executeTdLibRequest:request errorCode:@"GET_TEXT_ENTITIES_ERROR" resolve:resolve reject:reject];
     } @catch (NSException *exception) {
         reject(@"GET_TEXT_ENTITIES_EXCEPTION", exception.reason, nil);
     }
@@ -441,19 +811,27 @@ RCT_EXPORT_METHOD(td_json_client_send:(NSDictionary *)request
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
     @try {
-        [_clientLock lock];
-        void *c = _client;
-        [_clientLock unlock];
-        if (c == NULL) {
-            reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client is not initialized", nil);
+        if ([self rejectIfNoClient:reject]) return;
+        if (![request isKindOfClass:[NSDictionary class]]) {
+            TdLibRejectInvalidInput(reject, @"request must be an object");
             return;
         }
 
         NSDictionary *actualRequest = request;
 
         // Handle legacy setTdlibParameters format with nested "parameters" key
-        if ([request[@"@type"] isEqualToString:@"setTdlibParameters"] && request[@"parameters"]) {
+        if ([request[@"@type"] isEqual:@"setTdlibParameters"] && request[@"parameters"]) {
             NSDictionary *params = request[@"parameters"];
+            if (![params isKindOfClass:[NSDictionary class]]) {
+                TdLibRejectInvalidInput(reject, @"parameters must be an object");
+                return;
+            }
+            id apiId = params[@"api_id"];
+            NSString *apiHash = TdLibNonBlankString(params[@"api_hash"]);
+            if (!([apiId isKindOfClass:[NSNumber class]] || TdLibNonBlankString(apiId)) || !apiHash) {
+                TdLibRejectInvalidInput(reject, @"parameters.api_id and parameters.api_hash must be provided");
+                return;
+            }
             NSString *dbPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0]
                                 stringByAppendingPathComponent:@"tdlib"];
 
@@ -462,28 +840,41 @@ RCT_EXPORT_METHOD(td_json_client_send:(NSDictionary *)request
                 @"database_directory": dbPath,
                 @"use_message_database": @YES,
                 @"use_secret_chats": @YES,
-                @"api_id": params[@"api_id"],
-                @"api_hash": params[@"api_hash"],
-                @"system_language_code": params[@"system_language_code"] ?: @"en",
-                @"device_model": params[@"device_model"] ?: @"React Native",
-                @"system_version": params[@"system_version"] ?: @"1.0",
-                @"application_version": params[@"application_version"] ?: @"1.0",
-                @"enable_storage_optimizer": @YES,
+                @"api_id": apiId,
+                @"api_hash": apiHash,
+                @"system_language_code": TdLibNonEmptyString(params[@"system_language_code"]) ?: @"en",
+                @"device_model": TdLibNonEmptyString(params[@"device_model"]) ?: @"React Native",
+                @"system_version": TdLibNonEmptyString(params[@"system_version"]) ?: @"1.0",
+                @"application_version": TdLibNonEmptyString(params[@"application_version"]) ?: @"1.0",
                 @"use_file_database": @YES
             };
         }
 
         // Fire-and-forget: matches TDLib C API semantics.
         // Caller retrieves response via td_json_client_receive.
+        if (![NSJSONSerialization isValidJSONObject:actualRequest]) {
+            reject(@"JSON_SERIALIZATION_ERROR", @"Request cannot be serialized to JSON", nil);
+            return;
+        }
         NSError *error = nil;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:actualRequest options:0 error:&error];
-        if (error) {
-            reject(@"JSON_SERIALIZATION_ERROR", error.localizedDescription, nil);
+        if (!jsonData) {
+            reject(@"JSON_SERIALIZATION_ERROR", error.localizedDescription ?: @"Request cannot be serialized to JSON", nil);
             return;
         }
 
         NSString *jsonString = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        td_json_client_send(c, [jsonString UTF8String]);
+        // Send under _clientLock so -destroyClient cannot free the client mid-send.
+        [_clientLock lock];
+        void *c = _client;
+        if (c != NULL) {
+            td_json_client_send(c, [jsonString UTF8String]);
+        }
+        [_clientLock unlock];
+        if (c == NULL) {
+            reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client is not initialized", nil);
+            return;
+        }
         resolve(@"Request sent successfully");
     } @catch (NSException *exception) {
         reject(@"SEND_EXCEPTION", exception.reason, nil);
@@ -507,33 +898,55 @@ RCT_EXPORT_METHOD(td_json_client_receive:(RCTPromiseResolveBlock)resolve reject:
     }
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [self->_receiveLock lock];
-        [self->_clientLock lock];
-        void *inner = self->_client;
-        [self->_clientLock unlock];
-        if (inner == NULL) {
-            [self->_receiveLock unlock];
-            reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client not initialized", nil);
-            return;
-        }
-        const char *response = td_json_client_receive(inner, 10.0);
-        NSString *responseString = response ? [NSString stringWithUTF8String:response] : nil;
-        [self->_receiveLock unlock];
-        // This call may take authorizationStateClosed instead of the receive
-        // loop (e.g. one still in flight when the runtime reloads), so it has
-        // to tear the client down the same way the loop does.
-        if (responseString && [responseString containsString:@"authorizationStateClosed"]) {
-            NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:[responseString dataUsingEncoding:NSUTF8StringEncoding]
-                                                                 options:0
-                                                                   error:nil];
-            if ([dict isKindOfClass:[NSDictionary class]] && TdLibIsClosedUpdate(dict)) {
-                [self destroyClient];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
+        while (YES) {
+            [self->_receiveLock lock];
+            [self->_clientLock lock];
+            void *inner = self->_client;
+            NSUInteger generation = self->_clientGeneration;
+            // A startTdLib or a high-level request while this call waited
+            // started the receive loop; from now on it reads the client.
+            BOOL loopRunning = self->_receiveLoopRunning;
+            [self->_clientLock unlock];
+            if (inner == NULL || loopRunning) {
+                [self->_receiveLock unlock];
+                if (inner == NULL) {
+                    reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client not initialized", nil);
+                } else {
+                    reject(@"RECEIVE_LOOP_ACTIVE",
+                           @"The high-level API (startTdLib) became active during td_json_client_receive. "
+                           @"Use NativeEventEmitter to listen for 'tdlib-update' events instead.", nil);
+                }
+                return;
             }
-        }
-        if (responseString) {
+            NSTimeInterval remaining = [deadline timeIntervalSinceNow];
+            if (remaining <= 0) {
+                [self->_receiveLock unlock];
+                reject(@"RECEIVE_ERROR", @"No response from TDLib", nil);
+                return;
+            }
+            const char *response = td_json_client_receive(inner, remaining);
+            NSString *responseString = response ? [NSString stringWithUTF8String:response] : nil;
+            [self->_receiveLock unlock];
+            if (responseString == nil) continue;
+
+            NSDictionary *dict = TdLibParseJSON(responseString);
+            // TDLib hands each reply to whichever receive call is waiting. A
+            // reply to a request this module sent (e.g. startTdLib taking over
+            // this client) belongs to that promise; keep waiting for JS.
+            if (dict && [self settlePendingRequest:dict raw:responseString]) continue;
+
+            // This call may take the closing updates instead of the receive
+            // loop (e.g. one still in flight when the runtime reloads), so it
+            // handles them the same way the loop does.
+            if (TdLibIsClosingState(TdLibAuthorizationStateType(dict))) {
+                [self markClientClosing:generation];
+            }
+            if (TdLibIsClosedUpdate(dict)) {
+                [self destroyClientForGeneration:generation];
+            }
             resolve(responseString);
-        } else {
-            reject(@"RECEIVE_ERROR", @"No response from TDLib", nil);
+            return;
         }
     });
 }
@@ -544,23 +957,19 @@ RCT_EXPORT_METHOD(startTdLib:(NSDictionary *)parameters
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
     @try {
-        TdLibAwaitClosingClients();
-        [_clientLock lock];
-        if (_invalidated) {
-            [_clientLock unlock];
-            reject(@"MODULE_INVALIDATED", @"The React Native runtime that owns this module was reloaded or destroyed", nil);
+        // Validate and build the parameters before any client exists, so a
+        // bad value cannot leave a half-initialized client behind.
+        if (![parameters isKindOfClass:[NSDictionary class]]) {
+            TdLibRejectInvalidInput(reject, @"parameters must be an object");
             return;
         }
-        if (_client != NULL) {
-            [_clientLock unlock];
-            resolve(@"TDLib already started");
+        id apiId = parameters[@"api_id"];
+        NSString *apiHash = TdLibNonBlankString(parameters[@"api_hash"]);
+        if (!([apiId isKindOfClass:[NSNumber class]] || TdLibNonBlankString(apiId)) || !apiHash) {
+            TdLibRejectInvalidInput(reject, @"api_id and api_hash must be provided");
             return;
         }
-        _client = td_json_client_create();
-        void *c = _client;
-        td_json_client_send(c, "{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":0}");
-        [self ensureReceiveLoopLocked];
-        [_clientLock unlock];
+        id useTestDc = parameters[@"use_test_dc"];
 
         NSString *dbPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0]
                             stringByAppendingPathComponent:@"tdlib"];
@@ -570,20 +979,17 @@ RCT_EXPORT_METHOD(startTdLib:(NSDictionary *)parameters
             @"database_directory": dbPath,
             @"use_message_database": @YES,
             @"use_secret_chats": @YES,
-            @"api_id": parameters[@"api_id"],
-            @"api_hash": parameters[@"api_hash"],
-            @"system_language_code": parameters[@"system_language_code"] ?: @"en",
-            @"device_model": parameters[@"device_model"] ?: @"React Native",
-            @"system_version": parameters[@"system_version"] ?: @"1.0",
-            @"application_version": parameters[@"application_version"] ?: @"1.0",
-            @"enable_storage_optimizer": @YES,
+            @"api_id": apiId,
+            @"api_hash": apiHash,
+            @"system_language_code": TdLibNonEmptyString(parameters[@"system_language_code"]) ?: @"en",
+            @"device_model": TdLibNonEmptyString(parameters[@"device_model"]) ?: @"React Native",
+            @"system_version": TdLibNonEmptyString(parameters[@"system_version"]) ?: @"1.0",
+            @"application_version": TdLibNonEmptyString(parameters[@"application_version"]) ?: @"1.0",
             @"use_file_database": @YES,
-            @"use_test_dc": @([parameters[@"use_test_dc"] boolValue])
+            @"use_test_dc": @([useTestDc isKindOfClass:[NSNumber class]] && [useTestDc boolValue])
         };
 
-        [self sendTdLibRequest:params resolve:^(id result) {
-            resolve(@"TDLib service started successfully");
-        } reject:reject];
+        [self beginStart:params resolvers:@[resolve] rejectors:@[reject]];
     } @catch (NSException *exception) {
         reject(@"TDLIB_START_ERROR", exception.reason, nil);
     }
@@ -593,9 +999,13 @@ RCT_EXPORT_METHOD(login:(NSDictionary *)userDetails
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
     @try {
-        NSString *countryCode = userDetails[@"countrycode"];
-        NSString *phoneNumber = userDetails[@"phoneNumber"];
-        if (!countryCode || !phoneNumber) {
+        if ([self rejectIfNoClient:reject]) return;
+        id countryCodeValue = [userDetails isKindOfClass:[NSDictionary class]] ? userDetails[@"countrycode"] : nil;
+        id phoneNumberValue = [userDetails isKindOfClass:[NSDictionary class]] ? userDetails[@"phoneNumber"] : nil;
+        // Numbers are accepted too, as before; NSNull is not.
+        NSString *countryCode = [countryCodeValue isKindOfClass:[NSNumber class]] ? [countryCodeValue stringValue] : TdLibString(countryCodeValue);
+        NSString *phoneNumber = [phoneNumberValue isKindOfClass:[NSNumber class]] ? [phoneNumberValue stringValue] : TdLibString(phoneNumberValue);
+        if (countryCode.length == 0 || phoneNumber.length == 0) {
             reject(@"INVALID_INPUT", @"Both countrycode and phoneNumber must be provided", nil);
             return;
         }
@@ -625,7 +1035,8 @@ RCT_EXPORT_METHOD(login:(NSDictionary *)userDetails
 RCT_EXPORT_METHOD(verifyPhoneNumber:(NSString *)otp
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
-    if (!otp) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(otp)) {
         reject(@"INVALID_INPUT", @"otp must be provided", nil);
         return;
     }
@@ -641,7 +1052,8 @@ RCT_EXPORT_METHOD(verifyPhoneNumber:(NSString *)otp
 RCT_EXPORT_METHOD(verifyPassword:(NSString *)password
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
-    if (!password) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(password)) {
         reject(@"INVALID_INPUT", @"password must be provided", nil);
         return;
     }
@@ -677,16 +1089,24 @@ RCT_EXPORT_METHOD(getProfile:(RCTPromiseResolveBlock)resolve
 
 RCT_EXPORT_METHOD(logout:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    NSUInteger generation = [self currentClientGeneration];
     [self sendTdLibRequest:@{@"@type": @"logOut"} resolve:^(id result) {
+        // TDLib closes the client after logOut. Mark it closing now, so a
+        // startTdLib right after this waits for authorizationStateClosed and
+        // then starts a fresh client.
+        [self markClientClosing:generation];
         resolve(@"Logout successful");
     } reject:reject];
 }
 
 RCT_EXPORT_METHOD(destroy:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    NSUInteger generation = [self currentClientGeneration];
     [self sendTdLibRequest:@{@"@type": @"destroy"} resolve:^(id result) {
-        [self destroyClient];
-        [self rejectAllPending:@"CLIENT_DESTROYED" message:@"TDLib client was destroyed"];
+        // Keep the receive loop running, as Android does: it emits
+        // authorizationStateClosing/Closed on tdlib-update and tears the
+        // client down on Closed. Tearing it down here dropped those updates.
+        [self markClientClosing:generation];
         resolve(@"TDLib destroyed");
     } reject:reject];
 }
@@ -721,7 +1141,13 @@ RCT_EXPORT_METHOD(closeChat:(double)chatId
 RCT_EXPORT_METHOD(searchPublicChat:(NSString *)username
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
-    NSString *clean = [username hasPrefix:@"@"] ? [username substringFromIndex:1] : username;
+    if ([self rejectIfNoClient:reject]) return;
+    NSString *trimmed = [TdLibString(username) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    NSString *clean = [trimmed hasPrefix:@"@"] ? [trimmed substringFromIndex:1] : trimmed;
+    if (clean.length == 0) {
+        TdLibRejectInvalidInput(reject, @"username must be a non-empty string");
+        return;
+    }
     [self sendTdLibRequest:@{@"@type": @"searchPublicChat", @"username": clean} resolve:resolve reject:reject];
 }
 
@@ -729,12 +1155,15 @@ RCT_EXPORT_METHOD(searchChats:(NSString *)query
                   limit:(NSInteger)limit
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
-    int safeLimit = MAX(1, MIN(limit, 50));
+    if ([self rejectIfNoClient:reject]) return;
+    // An empty or missing query is valid (TDLib returns recently found
+    // chats). Trimmed, as on Android.
+    NSString *safeQuery = [TdLibString(query) ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    int safeLimit = (int)MAX(1, MIN(limit, 50));
     // Match Android: return JSON array of full chat objects, preserving order.
-    [self sendTdLibRequest:@{@"@type": @"searchChats", @"query": query ?: @"", @"limit": @(safeLimit)} resolve:^(id result) {
-        NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *chatIds = dict[@"chat_ids"];
+    [self sendTdLibRequest:@{@"@type": @"searchChats", @"query": safeQuery, @"limit": @(safeLimit)} resolve:^(id result) {
+        NSDictionary *dict = TdLibParseJSON(result);
+        NSArray *chatIds = [dict[@"chat_ids"] isKindOfClass:[NSArray class]] ? dict[@"chat_ids"] : nil;
         if (!chatIds || chatIds.count == 0) {
             resolve(@"[]");
             return;
@@ -839,9 +1268,8 @@ RCT_EXPORT_METHOD(getChats:(NSInteger)limit
         @"limit": @(limit)
     };
     [self sendTdLibRequest:request resolve:^(id result) {
-        NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *chatIds = dict[@"chat_ids"];
+        NSDictionary *dict = TdLibParseJSON(result);
+        NSArray *chatIds = [dict[@"chat_ids"] isKindOfClass:[NSArray class]] ? dict[@"chat_ids"] : nil;
 
         if (!chatIds || chatIds.count == 0) {
             resolve(@"[]");
@@ -932,6 +1360,11 @@ RCT_EXPORT_METHOD(sendMessage:(double)chatId
                   replyToMessageId:(double)replyToMessageId
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(text)) {
+        TdLibRejectInvalidInput(reject, @"text must be a non-empty string");
+        return;
+    }
     NSMutableDictionary *request = [@{
         @"@type": @"sendMessage",
         @"chat_id": @((long long)chatId),
@@ -939,7 +1372,7 @@ RCT_EXPORT_METHOD(sendMessage:(double)chatId
             @"@type": @"inputMessageText",
             @"text": @{
                 @"@type": @"formattedText",
-                @"text": text ?: @""
+                @"text": text
             }
         }
     } mutableCopy];
@@ -959,6 +1392,11 @@ RCT_EXPORT_METHOD(viewMessages:(double)chatId
                   forceRead:(BOOL)forceRead
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (![messageIds isKindOfClass:[NSArray class]]) {
+        TdLibRejectInvalidInput(reject, @"messageIds must be an array");
+        return;
+    }
     NSDictionary *request = @{
         @"@type": @"viewMessages",
         @"chat_id": @((long long)chatId),
@@ -1016,8 +1454,7 @@ RCT_EXPORT_METHOD(getChatMessagePosition:(double)chatId
     }
 
     [self sendTdLibRequest:request resolve:^(id result) {
-        NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSDictionary *dict = TdLibParseJSON(result);
 
         NSMutableDictionary *response = [@{@"raw": result ?: @""} mutableCopy];
         if (dict[@"count"]) {
@@ -1031,6 +1468,11 @@ RCT_EXPORT_METHOD(getMessagesCompat:(double)chatId
                   messageIds:(NSArray *)messageIds
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (![messageIds isKindOfClass:[NSArray class]]) {
+        TdLibRejectInvalidInput(reject, @"messageIds must be an array");
+        return;
+    }
     NSDictionary *request = @{
         @"@type": @"getMessages",
         @"chat_id": @((long long)chatId),
@@ -1047,6 +1489,11 @@ RCT_EXPORT_METHOD(addComment:(double)chatId
                   text:(NSString *)text
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(text)) {
+        TdLibRejectInvalidInput(reject, @"text must be a non-empty string");
+        return;
+    }
     NSMutableDictionary *request = [@{
         @"@type": @"sendMessage",
         @"chat_id": @((long long)chatId),
@@ -1080,8 +1527,13 @@ RCT_EXPORT_METHOD(addChannelComment:(double)chatId
                   text:(NSString *)text
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
     if (messageThreadId <= 0) {
         reject(@"ADD_CHANNEL_COMMENT_ERROR", @"messageThreadId must be a positive message thread id", nil);
+        return;
+    }
+    if (!TdLibNonEmptyString(text)) {
+        TdLibRejectInvalidInput(reject, @"text must be a non-empty string");
         return;
     }
 
@@ -1096,7 +1548,7 @@ RCT_EXPORT_METHOD(addChannelComment:(double)chatId
             @"@type": @"inputMessageText",
             @"text": @{
                 @"@type": @"formattedText",
-                @"text": text ?: @""
+                @"text": text
             },
             @"clear_draft": @YES
         }
@@ -1132,6 +1584,11 @@ RCT_EXPORT_METHOD(deleteMessages:(double)chatId
                   revoke:(BOOL)revoke
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (![messageIds isKindOfClass:[NSArray class]]) {
+        TdLibRejectInvalidInput(reject, @"messageIds must be an array");
+        return;
+    }
     NSDictionary *request = @{
         @"@type": @"deleteMessages",
         @"chat_id": @((long long)chatId),
@@ -1150,6 +1607,11 @@ RCT_EXPORT_METHOD(addMessageReaction:(double)chatId
                   emoji:(NSString *)emoji
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(emoji)) {
+        TdLibRejectInvalidInput(reject, @"emoji must be a non-empty string");
+        return;
+    }
     NSDictionary *request = @{
         @"@type": @"addMessageReaction",
         @"chat_id": @((long long)chatId),
@@ -1171,6 +1633,11 @@ RCT_EXPORT_METHOD(removeMessageReaction:(double)chatId
                   emoji:(NSString *)emoji
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(emoji)) {
+        TdLibRejectInvalidInput(reject, @"emoji must be a non-empty string");
+        return;
+    }
     NSDictionary *request = @{
         @"@type": @"removeMessageReaction",
         @"chat_id": @((long long)chatId),
@@ -1230,7 +1697,20 @@ RCT_EXPORT_METHOD(getUserProfilePhotos:(double)userId
 RCT_EXPORT_METHOD(getUsersCompat:(NSArray *)userIds
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
-    if (!userIds || userIds.count == 0) {
+    // Check the client first: the per-user requests below drop their
+    // rejections, so without this a missing client looked like "no users".
+    if ([self rejectIfNoClient:reject]) return;
+    if (![userIds isKindOfClass:[NSArray class]]) {
+        TdLibRejectInvalidInput(reject, @"userIds must be an array");
+        return;
+    }
+    for (id userId in userIds) {
+        if (![userId isKindOfClass:[NSNumber class]]) {
+            TdLibRejectInvalidInput(reject, @"userIds must contain only numbers");
+            return;
+        }
+    }
+    if (userIds.count == 0) {
         resolve(@"[]");
         return;
     }
@@ -1281,20 +1761,26 @@ RCT_EXPORT_METHOD(downloadFile:(NSInteger)fileId
         @"limit": @0,
         @"synchronous": @YES
     };
-    [self sendTdLibRequestWithRawResult:request resolve:resolve reject:reject];
+    // A synchronous download answers only when the file is done, which can
+    // take longer than the usual request timeout. Android waits too.
+    [self sendTdLibRequestWithRawResult:request timeout:kTdLibNoTimeout resolve:resolve reject:reject];
 }
 
 RCT_EXPORT_METHOD(downloadFileByRemoteId:(NSString *)remoteId
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(remoteId)) {
+        TdLibRejectInvalidInput(reject, @"remoteId must be a non-empty string");
+        return;
+    }
     NSDictionary *getFileRequest = @{
         @"@type": @"getRemoteFile",
         @"remote_file_id": remoteId
     };
     [self sendTdLibRequest:getFileRequest resolve:^(id result) {
-        NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *fileDict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSNumber *fileId = fileDict[@"id"];
+        NSDictionary *fileDict = TdLibParseJSON(result);
+        NSNumber *fileId = [fileDict[@"id"] isKindOfClass:[NSNumber class]] ? fileDict[@"id"] : nil;
         if (fileId) {
             NSDictionary *downloadRequest = @{
                 @"@type": @"downloadFile",
@@ -1304,7 +1790,8 @@ RCT_EXPORT_METHOD(downloadFileByRemoteId:(NSString *)remoteId
                 @"limit": @0,
                 @"synchronous": @YES
             };
-            [self sendTdLibRequestWithRawResult:downloadRequest resolve:resolve reject:reject];
+            // No timeout, as in downloadFile.
+            [self sendTdLibRequestWithRawResult:downloadRequest timeout:kTdLibNoTimeout resolve:resolve reject:reject];
         } else {
             reject(@"RESOLVE_FAILED", @"Could not resolve file by remote id", nil);
         }
@@ -1327,14 +1814,18 @@ RCT_EXPORT_METHOD(cancelDownloadByRemoteId:(NSString *)remoteFileId
                   onlyIfPending:(BOOL)onlyIfPending
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(remoteFileId)) {
+        TdLibRejectInvalidInput(reject, @"remoteFileId must be a non-empty string");
+        return;
+    }
     NSDictionary *getFileRequest = @{
         @"@type": @"getRemoteFile",
         @"remote_file_id": remoteFileId
     };
     [self sendTdLibRequest:getFileRequest resolve:^(id result) {
-        NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *fileDict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSNumber *fileId = fileDict[@"id"];
+        NSDictionary *fileDict = TdLibParseJSON(result);
+        NSNumber *fileId = [fileDict[@"id"] isKindOfClass:[NSNumber class]] ? fileDict[@"id"] : nil;
         if (fileId && [fileId intValue] != 0) {
             NSDictionary *cancelRequest = @{
                 @"@type": @"cancelDownloadFile",
@@ -1370,17 +1861,22 @@ RCT_EXPORT_METHOD(getFile:(NSInteger)fileId
 RCT_EXPORT_METHOD(getOption:(NSString *)name
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(name)) {
+        TdLibRejectInvalidInput(reject, @"name must be a non-empty string");
+        return;
+    }
     [self sendTdLibRequest:@{@"@type": @"getOption", @"name": name} resolve:^(id result) {
-        NSData *data = [result dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSString *type = dict[@"@type"];
+        NSDictionary *dict = TdLibParseJSON(result);
+        NSString *type = TdLibString(dict[@"@type"]);
 
         if ([type isEqualToString:@"optionValueString"]) {
             resolve(dict[@"value"]);
         } else if ([type isEqualToString:@"optionValueInteger"]) {
             resolve([NSString stringWithFormat:@"%@", dict[@"value"]]);
         } else if ([type isEqualToString:@"optionValueBoolean"]) {
-            resolve([NSString stringWithFormat:@"%@", dict[@"value"]]);
+            // NSNumber booleans print as 1/0; Android resolves "true"/"false".
+            resolve([dict[@"value"] boolValue] ? @"true" : @"false");
         } else if ([type isEqualToString:@"optionValueEmpty"]) {
             resolve(nil);
         } else {
@@ -1393,18 +1889,42 @@ RCT_EXPORT_METHOD(setOption:(NSString *)name
                   value:(NSDictionary *)value
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
-    NSString *type = value[@"type"];
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(name)) {
+        TdLibRejectInvalidInput(reject, @"name must be a non-empty string");
+        return;
+    }
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        TdLibRejectInvalidInput(reject, @"value must be an object with type and value");
+        return;
+    }
+    NSString *type = TdLibString(value[@"type"]);
+    id rawValue = value[@"value"];
     NSMutableDictionary *optionValue = [NSMutableDictionary new];
 
     if ([type isEqualToString:@"string"]) {
+        if (!TdLibString(rawValue)) {
+            TdLibRejectInvalidInput(reject, @"value.value must be a string");
+            return;
+        }
         optionValue[@"@type"] = @"optionValueString";
-        optionValue[@"value"] = value[@"value"];
+        optionValue[@"value"] = rawValue;
     } else if ([type isEqualToString:@"integer"]) {
+        if (![rawValue isKindOfClass:[NSNumber class]]) {
+            TdLibRejectInvalidInput(reject, @"value.value must be a number");
+            return;
+        }
         optionValue[@"@type"] = @"optionValueInteger";
-        optionValue[@"value"] = value[@"value"];
+        // Whole number, as Android's (long) cast does.
+        optionValue[@"value"] = @([rawValue longLongValue]);
     } else if ([type isEqualToString:@"boolean"]) {
+        if (![rawValue isKindOfClass:[NSNumber class]]) {
+            TdLibRejectInvalidInput(reject, @"value.value must be a boolean");
+            return;
+        }
         optionValue[@"@type"] = @"optionValueBoolean";
-        optionValue[@"value"] = value[@"value"];
+        // Serialize as JSON true/false even if JS passed 1/0.
+        optionValue[@"value"] = @([rawValue boolValue]);
     } else if ([type isEqualToString:@"empty"]) {
         optionValue[@"@type"] = @"optionValueEmpty";
     } else {
@@ -1425,13 +1945,12 @@ RCT_EXPORT_METHOD(setOption:(NSString *)name
 // ==================== Utilities ====================
 
 RCT_EXPORT_METHOD(echoToJs:(NSDictionary *)message) {
-    if (_hasListeners) {
-        NSDictionary *event = @{
-            @"type": @"EchoFromObjC",
-            @"payload": message
-        };
-        [self sendEventWithName:@"tdlib-update" body:event];
-    }
+    // Always emit, as Android and the update events do.
+    NSDictionary *event = @{
+        @"type": @"EchoFromObjC",
+        @"payload": message ?: @{}
+    };
+    [self sendEventWithName:@"tdlib-update" body:event];
 }
 
 - (std::shared_ptr<facebook::react::TurboModule>)getTurboModule:
