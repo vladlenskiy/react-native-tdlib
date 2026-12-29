@@ -382,6 +382,77 @@ public class TdLibModule extends NativeTdLibSpec {
         return null;
     }
 
+    // Options objects, as on iOS: a missing (or null) option gives the default
+    // and unknown keys are ignored. A known option of the wrong type throws
+    // InvalidOptionException, which the method turns into INVALID_INPUT
+    // before anything is sent. Java's double-to-int cast saturates, like
+    // iOS TdLibInt.
+    private static final class InvalidOptionException extends IllegalArgumentException {
+        InvalidOptionException(String message) {
+            super(message);
+        }
+    }
+
+    private static boolean isMissing(ReadableMap options, String key) {
+        return options == null || !options.hasKey(key) || options.isNull(key);
+    }
+
+    // Null when missing.
+    private static String optionString(ReadableMap options, String key) {
+        if (isMissing(options, key)) {
+            return null;
+        }
+        if (options.getType(key) != ReadableType.String) {
+            throw new InvalidOptionException("options." + key + " must be a string");
+        }
+        return options.getString(key);
+    }
+
+    private static double optionNumber(ReadableMap options, String key, double fallback) {
+        if (isMissing(options, key)) {
+            return fallback;
+        }
+        double value = options.getType(key) == ReadableType.Number ? options.getDouble(key) : Double.NaN;
+        if (Double.isNaN(value) || Double.isInfinite(value)) {
+            throw new InvalidOptionException("options." + key + " must be a number");
+        }
+        return value;
+    }
+
+    private static boolean optionBoolean(ReadableMap options, String key, boolean fallback) {
+        if (isMissing(options, key)) {
+            return fallback;
+        }
+        if (options.getType(key) != ReadableType.Boolean) {
+            throw new InvalidOptionException("options." + key + " must be a boolean");
+        }
+        return options.getBoolean(key);
+    }
+
+    // options.limit clamped to 1..max.
+    private static int optionLimit(ReadableMap options, double fallback, int max) {
+        double limit = optionNumber(options, "limit", fallback);
+        return (int) Math.max(1, Math.min(limit, max));
+    }
+
+    // Plain text without entities; null for missing or "".
+    private static TdApi.FormattedText plainText(String text) {
+        return isEmpty(text) ? null : new TdApi.FormattedText(text, null);
+    }
+
+    // A non-empty array of numbers, else null.
+    private static long[] messageIdArray(ReadableArray array) {
+        if (array == null || array.size() == 0) {
+            return null;
+        }
+        for (int i = 0; i < array.size(); i++) {
+            if (array.getType(i) != ReadableType.Number) {
+                return null;
+            }
+        }
+        return toLongArray(array);
+    }
+
     private static long[] toLongArray(ReadableArray array) {
         long[] ids = new long[array.size()];
         for (int i = 0; i < ids.length; i++) {
@@ -1178,16 +1249,35 @@ public void searchChats(String query, double limitArg, Promise promise) {
 
     @Override
     @ReactMethod
-    public void downloadFile(double fileIdArg, Promise promise) {
+    public void downloadFile(double fileIdArg, ReadableMap options, Promise promise) {
         int fileId = (int) fileIdArg;
         try {
             Client c = requireClient(promise);
             if (c == null) return;
 
-            // synchronous=true: TDLib answers when the download has finished,
-            // failed or been canceled. No timeout, so large files can finish.
-            TdApi.DownloadFile request = new TdApi.DownloadFile(fileId, 1, 0, 0, true);
+            double priority = optionNumber(options, "priority", 1);
+            boolean synchronous = optionBoolean(options, "synchronous", true);
+            double offset = optionNumber(options, "offset", 0);
+            double limit = optionNumber(options, "limit", 0);
+            if (priority < 1 || priority > 32) {
+                rejectInvalidInput(promise, "options.priority must be between 1 and 32");
+                return;
+            }
+            // synchronous (the default): TDLib answers when the download has
+            // finished, failed or been canceled. No timeout, so large files
+            // can finish. Otherwise it answers once the download has started
+            // and progress comes as updateFile.
+            TdApi.DownloadFile request = new TdApi.DownloadFile(
+                fileId,
+                (int) priority,
+                (long) offset,
+                (long) limit,
+                synchronous
+            );
+            // {raw: <file JSON>} in both modes, as before.
             sendRequest(c, request, promise, resolveRaw(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
         } catch (Exception e) {
             promise.reject("DOWNLOAD_ERROR", e.getMessage());
         }
@@ -2050,6 +2140,511 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
     }
 
 
+
+    // ==================== Media, editing, forwarding ====================
+    // These resolve with TDLib's result as a JSON string, like invoke.
+
+    // Sends `content` like sendMessage: no topic, the reply from
+    // options.replyToMessageId, default send options.
+    private void sendContent(Client c, double chatId, ReadableMap options, TdApi.InputMessageContent content, Promise promise) {
+        TdApi.SendMessage request = new TdApi.SendMessage(
+            (long) chatId,
+            null,   // topicId
+            replyToMessage(optionNumber(options, "replyToMessageId", 0)),
+            defaultSendOptions(),
+            null,   // replyMarkup
+            content
+        );
+        sendRequest(c, request, promise, resolveJson(promise));
+    }
+
+    @Override
+    @ReactMethod
+    public void sendPhoto(double chatId, String path, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(path)) {
+                rejectInvalidInput(promise, "path must be a non-empty string");
+                return;
+            }
+
+            TdApi.InputPhoto photo = new TdApi.InputPhoto(
+                new TdApi.InputFileLocal(path),
+                null,       // thumbnail
+                null,       // video (live photo)
+                new int[0], // addedStickerFileIds
+                (int) optionNumber(options, "width", 0),
+                (int) optionNumber(options, "height", 0)
+            );
+            TdApi.InputMessagePhoto content = new TdApi.InputMessagePhoto(
+                photo,
+                plainText(optionString(options, "caption")),
+                false,  // showCaptionAboveMedia
+                null,   // selfDestructType
+                optionBoolean(options, "hasSpoiler", false)
+            );
+            sendContent(c, chatId, options, content, promise);
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("SEND_PHOTO_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void sendVideo(double chatId, String path, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(path)) {
+                rejectInvalidInput(promise, "path must be a non-empty string");
+                return;
+            }
+
+            TdApi.InputVideo video = new TdApi.InputVideo(
+                new TdApi.InputFileLocal(path),
+                null,       // thumbnail
+                null,       // cover
+                0,          // startTimestamp
+                new int[0], // addedStickerFileIds
+                (int) optionNumber(options, "duration", 0),
+                (int) optionNumber(options, "width", 0),
+                (int) optionNumber(options, "height", 0),
+                optionBoolean(options, "supportsStreaming", false)
+            );
+            TdApi.InputMessageVideo content = new TdApi.InputMessageVideo(
+                video,
+                plainText(optionString(options, "caption")),
+                false,  // showCaptionAboveMedia
+                null,   // selfDestructType
+                optionBoolean(options, "hasSpoiler", false)
+            );
+            sendContent(c, chatId, options, content, promise);
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("SEND_VIDEO_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void sendDocument(double chatId, String path, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(path)) {
+                rejectInvalidInput(promise, "path must be a non-empty string");
+                return;
+            }
+
+            TdApi.InputDocument document = new TdApi.InputDocument(
+                new TdApi.InputFileLocal(path),
+                null,   // thumbnail
+                optionBoolean(options, "disableContentTypeDetection", false)
+            );
+            TdApi.InputMessageDocument content = new TdApi.InputMessageDocument(
+                document,
+                plainText(optionString(options, "caption"))
+            );
+            sendContent(c, chatId, options, content, promise);
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("SEND_DOCUMENT_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void sendVoiceNote(double chatId, String path, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(path)) {
+                rejectInvalidInput(promise, "path must be a non-empty string");
+                return;
+            }
+
+            TdApi.InputVoiceNote voiceNote = new TdApi.InputVoiceNote(
+                new TdApi.InputFileLocal(path),
+                (int) optionNumber(options, "duration", 0),
+                new byte[0]  // no waveform
+            );
+            TdApi.InputMessageVoiceNote content = new TdApi.InputMessageVoiceNote(
+                voiceNote,
+                plainText(optionString(options, "caption")),
+                null    // selfDestructType
+            );
+            sendContent(c, chatId, options, content, promise);
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("SEND_VOICE_NOTE_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void editMessageText(double chatId, double messageId, String text, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(text)) {
+                rejectInvalidInput(promise, "text must be a non-empty string");
+                return;
+            }
+
+            TdApi.InputMessageText content = new TdApi.InputMessageText(
+                new TdApi.FormattedText(text, null),
+                null,   // linkPreviewOptions
+                false   // clearDraft
+            );
+            TdApi.EditMessageText request = new TdApi.EditMessageText(
+                (long) chatId,
+                (long) messageId,
+                null,   // replyMarkup
+                content
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (Exception e) {
+            promise.reject("EDIT_MESSAGE_TEXT_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void editMessageCaption(double chatId, double messageId, String caption, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            // "" removes the caption; only a missing value is invalid.
+            if (caption == null) {
+                rejectInvalidInput(promise, "caption must be a string");
+                return;
+            }
+
+            TdApi.EditMessageCaption request = new TdApi.EditMessageCaption(
+                (long) chatId,
+                (long) messageId,
+                null,   // replyMarkup
+                plainText(caption), // null removes the caption
+                false   // showCaptionAboveMedia
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (Exception e) {
+            promise.reject("EDIT_MESSAGE_CAPTION_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void forwardMessages(double chatId, double fromChatId, ReadableArray messageIds, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            long[] ids = messageIdArray(messageIds);
+            if (ids == null) {
+                rejectInvalidInput(promise, "messageIds must be a non-empty array of numbers");
+                return;
+            }
+
+            TdApi.ForwardMessages request = new TdApi.ForwardMessages(
+                (long) chatId,
+                null,   // topicId
+                (long) fromChatId,
+                ids,
+                defaultSendOptions(),
+                optionBoolean(options, "sendCopy", false),
+                optionBoolean(options, "removeCaption", false)
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("FORWARD_MESSAGES_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void pinChatMessage(double chatId, double messageId, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            TdApi.PinChatMessage request = new TdApi.PinChatMessage(
+                (long) chatId,
+                (long) messageId,
+                optionBoolean(options, "disableNotification", false),
+                optionBoolean(options, "onlyForSelf", false)
+            );
+            sendRequest(c, request, promise, object -> promise.resolve(true));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("PIN_CHAT_MESSAGE_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void unpinChatMessage(double chatId, double messageId, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            TdApi.UnpinChatMessage request = new TdApi.UnpinChatMessage((long) chatId, (long) messageId);
+            sendRequest(c, request, promise, object -> promise.resolve(true));
+        } catch (Exception e) {
+            promise.reject("UNPIN_CHAT_MESSAGE_EXCEPTION", e.getMessage());
+        }
+    }
+
+    private static final String CHAT_ACTION_NAMES =
+        "typing, recordingVideo, uploadingVideo, recordingVoiceNote, uploadingVoiceNote, uploadingPhoto, "
+        + "uploadingDocument, choosingSticker, choosingLocation, choosingContact, cancel";
+
+    // The uploading actions start at progress 0. Null for an unknown name.
+    private static TdApi.ChatAction chatAction(String name) {
+        if (name == null) {
+            return null;
+        }
+        switch (name) {
+            case "typing": return new TdApi.ChatActionTyping();
+            case "recordingVideo": return new TdApi.ChatActionRecordingVideo();
+            case "uploadingVideo": return new TdApi.ChatActionUploadingVideo(0);
+            case "recordingVoiceNote": return new TdApi.ChatActionRecordingVoiceNote();
+            case "uploadingVoiceNote": return new TdApi.ChatActionUploadingVoiceNote(0);
+            case "uploadingPhoto": return new TdApi.ChatActionUploadingPhoto(0);
+            case "uploadingDocument": return new TdApi.ChatActionUploadingDocument(0);
+            case "choosingSticker": return new TdApi.ChatActionChoosingSticker();
+            case "choosingLocation": return new TdApi.ChatActionChoosingLocation();
+            case "choosingContact": return new TdApi.ChatActionChoosingContact();
+            case "cancel": return new TdApi.ChatActionCancel();
+            default: return null;
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void sendChatAction(double chatId, String action, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            // Never null: TDLib reads a null action as "cancel".
+            TdApi.ChatAction chatAction = chatAction(action);
+            if (chatAction == null) {
+                rejectInvalidInput(promise, "action must be one of: " + CHAT_ACTION_NAMES);
+                return;
+            }
+
+            TdApi.SendChatAction request = new TdApi.SendChatAction(
+                (long) chatId,
+                null,   // topicId
+                "",     // businessConnectionId
+                chatAction
+            );
+            sendRequest(c, request, promise, object -> promise.resolve(true));
+        } catch (Exception e) {
+            promise.reject("SEND_CHAT_ACTION_EXCEPTION", e.getMessage());
+        }
+    }
+
+    // ==================== Search and forum topics ====================
+
+    private static final String SEARCH_FILTER_PREFIX = "searchMessagesFilter";
+    private static final String SEARCH_FILTER_NAMES =
+        "empty, animation, audio, document, photo, poll, video, voiceNote, photoAndVideo, url, chatPhoto, "
+        + "videoNote, voiceAndVideoNote, mention, unreadMention, unreadReaction, unreadPollVote, failedToSend, pinned";
+
+    // A SearchMessagesFilter by name: "photo", "Photo" or
+    // "searchMessagesFilterPhoto", as on iOS. Null for an unknown name.
+    private static TdApi.SearchMessagesFilter searchFilter(String name) {
+        if (isEmpty(name)) {
+            return null;
+        }
+        String type = name.startsWith(SEARCH_FILTER_PREFIX)
+            ? name
+            : SEARCH_FILTER_PREFIX + Character.toUpperCase(name.charAt(0)) + name.substring(1);
+        switch (type) {
+            case "searchMessagesFilterEmpty": return new TdApi.SearchMessagesFilterEmpty();
+            case "searchMessagesFilterAnimation": return new TdApi.SearchMessagesFilterAnimation();
+            case "searchMessagesFilterAudio": return new TdApi.SearchMessagesFilterAudio();
+            case "searchMessagesFilterDocument": return new TdApi.SearchMessagesFilterDocument();
+            case "searchMessagesFilterPhoto": return new TdApi.SearchMessagesFilterPhoto();
+            case "searchMessagesFilterPoll": return new TdApi.SearchMessagesFilterPoll();
+            case "searchMessagesFilterVideo": return new TdApi.SearchMessagesFilterVideo();
+            case "searchMessagesFilterVoiceNote": return new TdApi.SearchMessagesFilterVoiceNote();
+            case "searchMessagesFilterPhotoAndVideo": return new TdApi.SearchMessagesFilterPhotoAndVideo();
+            case "searchMessagesFilterUrl": return new TdApi.SearchMessagesFilterUrl();
+            case "searchMessagesFilterChatPhoto": return new TdApi.SearchMessagesFilterChatPhoto();
+            case "searchMessagesFilterVideoNote": return new TdApi.SearchMessagesFilterVideoNote();
+            case "searchMessagesFilterVoiceAndVideoNote": return new TdApi.SearchMessagesFilterVoiceAndVideoNote();
+            case "searchMessagesFilterMention": return new TdApi.SearchMessagesFilterMention();
+            case "searchMessagesFilterUnreadMention": return new TdApi.SearchMessagesFilterUnreadMention();
+            case "searchMessagesFilterUnreadReaction": return new TdApi.SearchMessagesFilterUnreadReaction();
+            case "searchMessagesFilterUnreadPollVote": return new TdApi.SearchMessagesFilterUnreadPollVote();
+            case "searchMessagesFilterFailedToSend": return new TdApi.SearchMessagesFilterFailedToSend();
+            case "searchMessagesFilterPinned": return new TdApi.SearchMessagesFilterPinned();
+            default: return null;
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void searchChatMessages(double chatId, String query, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            double fromMessageId = optionNumber(options, "fromMessageId", 0);
+            double offset = optionNumber(options, "offset", 0);
+            int limit = optionLimit(options, 50, 100);
+            String filterName = optionString(options, "filter");
+            TdApi.SearchMessagesFilter filter = null;
+            if (filterName != null) {
+                filter = searchFilter(filterName);
+                if (filter == null) {
+                    rejectInvalidInput(promise, "options.filter must be a SearchMessagesFilter name, "
+                        + "such as photo or searchMessagesFilterPhoto: " + SEARCH_FILTER_NAMES);
+                    return;
+                }
+            }
+
+            // An empty query is valid, for example with a filter to list
+            // media. TDLib itself rejects a non-empty query with the
+            // unreadMention, unreadReaction and unreadPollVote filters.
+            TdApi.SearchChatMessages request = new TdApi.SearchChatMessages(
+                (long) chatId,
+                null,   // topicId: all topics
+                query != null ? query : "",
+                null,   // senderId: any sender
+                (long) fromMessageId,
+                (int) offset,
+                limit,
+                filter
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("SEARCH_CHAT_MESSAGES_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void getForumTopics(double chatId, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            String query = optionString(options, "query");
+            TdApi.GetForumTopics request = new TdApi.GetForumTopics(
+                (long) chatId,
+                query != null ? query : "",
+                0L,     // iconCustomEmojiId: any icon
+                false,  // excludeOpen
+                false,  // excludeClosed
+                (int) optionNumber(options, "offsetDate", 0),
+                (long) optionNumber(options, "offsetMessageId", 0),
+                (int) optionNumber(options, "offsetForumTopicId", 0),
+                optionLimit(options, 100, 100)
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("GET_FORUM_TOPICS_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void getForumTopicHistory(double chatId, double forumTopicId, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            TdApi.GetForumTopicHistory request = new TdApi.GetForumTopicHistory(
+                (long) chatId,
+                (int) forumTopicId,
+                (long) optionNumber(options, "fromMessageId", 0),
+                (int) optionNumber(options, "offset", 0),
+                optionLimit(options, 50, 100)
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("GET_FORUM_TOPIC_HISTORY_EXCEPTION", e.getMessage());
+        }
+    }
+
+    // Same set as NSCharacterSet.whitespaceAndNewlineCharacterSet on iOS:
+    // Unicode separators (Zs/Zl/Zp), U+0009..U+000D and U+0085.
+    // String.trim() strips only chars <= U+0020; strip() needs API 30+.
+    private static boolean isBlank(String s) {
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            if (!Character.isSpaceChar(cp) && !(cp >= 0x09 && cp <= 0x0D) && cp != 0x85) {
+                return false;
+            }
+            i += Character.charCount(cp);
+        }
+        return true;
+    }
+
+    // The topic icon colors TDLib accepts (ForumTopicIcon, createForumTopic).
+    private static final int[] FORUM_TOPIC_COLORS = {
+        0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F
+    };
+
+    @Override
+    @ReactMethod
+    public void createForumTopic(double chatId, String name, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            // Blank names are rejected too, as iOS TdLibNonBlankString.
+            if (name == null || isBlank(name)) {
+                rejectInvalidInput(promise, "name must be a non-empty string");
+                return;
+            }
+            // Without iconColor the icon is left out and Telegram picks the color.
+            double color = optionNumber(options, "iconColor", -1);
+            TdApi.ForumTopicIcon icon = null;
+            if (!isMissing(options, "iconColor")) {
+                boolean allowed = false;
+                for (int allowedColor : FORUM_TOPIC_COLORS) {
+                    if (color == allowedColor) {
+                        allowed = true;
+                        break;
+                    }
+                }
+                if (!allowed) {
+                    rejectInvalidInput(promise, "options.iconColor must be one of 0x6FB9F0, 0xFFD67E, 0xCB86DB, "
+                        + "0x8EEE98, 0xFF93B2, 0xFB6F5F");
+                    return;
+                }
+                icon = new TdApi.ForumTopicIcon((int) color, 0L);
+            }
+
+            TdApi.CreateForumTopic request = new TdApi.CreateForumTopic(
+                (long) chatId,
+                name,
+                false,  // isNameImplicit
+                icon
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("CREATE_FORUM_TOPIC_EXCEPTION", e.getMessage());
+        }
+    }
 
     // =================================== Helpers ========================================
 
