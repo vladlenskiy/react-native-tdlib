@@ -3,7 +3,7 @@
  *
  * Two modes:
  *  - Safe: read-only calls only. Run "Run Safe Tests" to sweep most of the API.
- *  - Destructive: writes (sendMessage, addComment, setOption, etc.). Each has its own button.
+ *  - Destructive: writes (sendMessage, sendPhoto, forwardMessages, addComment, setOption, etc.). Each has its own button.
  *
  * Requirements: user must be authenticated on the Auth tab first.
  */
@@ -51,6 +51,9 @@ const safeMethods = [
   'getMessageThread',
   'getMessageThreadHistory',
   'getChatMessagePosition',
+  'searchChatMessages',
+  'getForumTopics',
+  'getForumTopicHistory',
   'getAddedReactions',
   'getUserProfile',
   'getUserFull',
@@ -78,6 +81,17 @@ const destructiveMethods = [
   'addChannelComment',
   'deleteComment',
   'deleteMessages',
+  'sendPhoto',
+  'sendVideo',
+  'sendDocument',
+  'sendVoiceNote',
+  'editMessageText',
+  'editMessageCaption',
+  'forwardMessages',
+  'pinChatMessage',
+  'unpinChatMessage',
+  'sendChatAction',
+  'createForumTopic',
   'joinChat',
   'leaveChat',
   'verifyPhoneNumber',
@@ -169,6 +183,9 @@ const MethodsTestExample: React.FC = () => {
   const [sampleMessageId, setSampleMessageId] = useState<string>('');
   const [sampleUserId, setSampleUserId] = useState<string>('');
   const [testMessageText, setTestMessageText] = useState('Hello from test');
+  // A local file for the sendPhoto / sendVideo / sendDocument / sendVoiceNote
+  // buttons. On Android it must be a file path, not a content:// URI.
+  const [sampleFilePath, setSampleFilePath] = useState('');
   const [log, setLog] = useState<string[]>([]);
 
   const discoveredRef = useRef<{
@@ -353,6 +370,9 @@ const MethodsTestExample: React.FC = () => {
           ? undefined
           : {skipReason: 'no photo or video in the last 20 messages'},
       );
+      await run('searchChatMessages', () =>
+        TdLib.searchChatMessages(cid, '', {filter: 'photoAndVideo', limit: 10}),
+      );
       await run('getMessageThread', async () => {
         const mid = discoveredRef.current.messageId;
         if (!mid) {
@@ -397,13 +417,39 @@ const MethodsTestExample: React.FC = () => {
           }
         } catch {}
       }
+      const forum: {isForum?: boolean; topicId?: number} = {};
       if (supergroupId) {
-        await run('getSupergroup', () => TdLib.getSupergroup(supergroupId));
+        await run('getSupergroup', async () => {
+          const r = await TdLib.getSupergroup(supergroupId);
+          try {
+            forum.isForum = !!JSON.parse(r.raw)?.is_forum;
+          } catch {}
+          return r;
+        });
       } else {
         setResult('getSupergroup', {
           status: 'skip',
           message: 'no supergroup chat found; run Destructive/Manual',
         });
+      }
+
+      // Forum topics need a forum supergroup.
+      if (forum.isForum) {
+        await run('getForumTopics', async () => {
+          const r = await TdLib.getForumTopics(cid, {limit: 10});
+          forum.topicId = JSON.parse(r)?.topics?.[0]?.info?.forum_topic_id;
+          return r;
+        });
+        const topicId = forum.topicId;
+        await run(
+          'getForumTopicHistory',
+          () => TdLib.getForumTopicHistory(cid, topicId ?? 0, {limit: 10}),
+          topicId ? undefined : {skipReason: 'forum has no topics'},
+        );
+      } else {
+        ['getForumTopics', 'getForumTopicHistory'].forEach(m =>
+          setResult(m, {status: 'skip', message: 'first chat is not a forum'}),
+        );
       }
     } else {
       const chatDependent = [
@@ -415,6 +461,9 @@ const MethodsTestExample: React.FC = () => {
         'getMessage',
         'getMessagesCompat',
         'getChatMessagePosition',
+        'searchChatMessages',
+        'getForumTopics',
+        'getForumTopicHistory',
         'getMessageThread',
         'getMessageThreadHistory',
         'getAddedReactions',
@@ -446,8 +495,11 @@ const MethodsTestExample: React.FC = () => {
 
     // File ops — probe with file_id=1 (may not exist, but exercises the bridge)
     await run('getFile', () => TdLib.getFile(1).catch(e => ({err: e.message})) as any);
+    // synchronous: false so the sweep does not wait for a whole file.
     await run('downloadFile', () =>
-      TdLib.downloadFile(1).catch(e => ({err: e.message})) as any,
+      TdLib.downloadFile(1, {synchronous: false}).catch(e => ({
+        err: e.message,
+      })) as any,
     );
     await run('downloadFileByRemoteId', () =>
       TdLib.downloadFileByRemoteId('nonexistent').catch(
@@ -604,6 +656,116 @@ const MethodsTestExample: React.FC = () => {
     await run('deleteMessages', () => TdLib.deleteMessages(cid, mids));
   }, [appendLog, run, sampleChatId, sampleMessageId]);
 
+  const runSendFile = useCallback(
+    async (
+      name: 'sendPhoto' | 'sendVideo' | 'sendDocument' | 'sendVoiceNote',
+    ) => {
+      const cid = Number(sampleChatId);
+      const path = sampleFilePath.trim();
+      if (!cid || !path) {
+        appendLog('⚠ set sampleChatId + a local file path first');
+        return;
+      }
+      const options = {caption: testMessageText};
+      await run(name, () => {
+        switch (name) {
+          case 'sendPhoto':
+            return TdLib.sendPhoto(cid, path, options);
+          case 'sendVideo':
+            return TdLib.sendVideo(cid, path, {...options, supportsStreaming: true});
+          case 'sendDocument':
+            return TdLib.sendDocument(cid, path, options);
+          case 'sendVoiceNote':
+            return TdLib.sendVoiceNote(cid, path, options);
+        }
+      });
+    },
+    [appendLog, run, sampleChatId, sampleFilePath, testMessageText],
+  );
+
+  const runEditText = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    const mid = Number(sampleMessageId);
+    if (!cid || !mid) {
+      appendLog('⚠ set sampleChatId+sampleMessageId first');
+      return;
+    }
+    await run('editMessageText', () =>
+      TdLib.editMessageText(cid, mid, testMessageText),
+    );
+  }, [appendLog, run, sampleChatId, sampleMessageId, testMessageText]);
+
+  const runEditCaption = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    const mid = Number(sampleMessageId);
+    if (!cid || !mid) {
+      appendLog('⚠ set sampleChatId+sampleMessageId (a media message) first');
+      return;
+    }
+    await run('editMessageCaption', () =>
+      TdLib.editMessageCaption(cid, mid, testMessageText),
+    );
+  }, [appendLog, run, sampleChatId, sampleMessageId, testMessageText]);
+
+  // Forwards the sample message(s) into the same chat.
+  const runForward = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    const mids = sampleMessageId
+      .split(',')
+      .map(id => Number(id.trim()))
+      .filter(id => Number.isFinite(id) && id > 0)
+      .sort((a, b) => a - b);
+    if (!cid || mids.length === 0) {
+      appendLog('⚠ set sampleChatId+sampleMessageId first');
+      return;
+    }
+    await run('forwardMessages', () => TdLib.forwardMessages(cid, cid, mids));
+  }, [appendLog, run, sampleChatId, sampleMessageId]);
+
+  const runPin = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    const mid = Number(sampleMessageId);
+    if (!cid || !mid) {
+      appendLog('⚠ set sampleChatId+sampleMessageId first');
+      return;
+    }
+    await run('pinChatMessage', () =>
+      TdLib.pinChatMessage(cid, mid, {disableNotification: true}),
+    );
+  }, [appendLog, run, sampleChatId, sampleMessageId]);
+
+  const runUnpin = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    const mid = Number(sampleMessageId);
+    if (!cid || !mid) {
+      appendLog('⚠ set sampleChatId+sampleMessageId first');
+      return;
+    }
+    await run('unpinChatMessage', () => TdLib.unpinChatMessage(cid, mid));
+  }, [appendLog, run, sampleChatId, sampleMessageId]);
+
+  const runChatAction = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    if (!cid) {
+      appendLog('⚠ set sampleChatId first');
+      return;
+    }
+    await run('sendChatAction', () => TdLib.sendChatAction(cid, 'typing'));
+  }, [appendLog, run, sampleChatId]);
+
+  const runCreateTopic = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    if (!cid) {
+      appendLog('⚠ set sampleChatId (a forum supergroup) first');
+      return;
+    }
+    await run('createForumTopic', () =>
+      TdLib.createForumTopic(cid, 'Test topic from example', {
+        iconColor: 0x6fb9f0,
+      }),
+    );
+  }, [appendLog, run, sampleChatId]);
+
   const stats = useMemo(() => {
     const vals = Object.values(results);
     return {
@@ -692,6 +854,14 @@ const MethodsTestExample: React.FC = () => {
         onChangeText={setTestMessageText}
         style={styles.input}
       />
+      <TextInput
+        value={sampleFilePath}
+        onChangeText={setSampleFilePath}
+        placeholder="local file path for send* (not content://)"
+        placeholderTextColor="gray"
+        autoCapitalize="none"
+        style={styles.input}
+      />
 
       <View style={styles.buttonGrid}>
         <Button title="sendMessage" onPress={runSendMessage} />
@@ -702,6 +872,17 @@ const MethodsTestExample: React.FC = () => {
         <Button title="Channel comment" onPress={runChannelComment} />
         <Button title="deleteComment" onPress={runDeleteComment} />
         <Button title="deleteMessages" onPress={runDeleteMessages} />
+        <Button title="sendPhoto" onPress={() => runSendFile('sendPhoto')} />
+        <Button title="sendVideo" onPress={() => runSendFile('sendVideo')} />
+        <Button title="sendDocument" onPress={() => runSendFile('sendDocument')} />
+        <Button title="sendVoiceNote" onPress={() => runSendFile('sendVoiceNote')} />
+        <Button title="editMessageText" onPress={runEditText} />
+        <Button title="editMessageCaption" onPress={runEditCaption} />
+        <Button title="forwardMessages (same chat)" onPress={runForward} />
+        <Button title="pinChatMessage" onPress={runPin} />
+        <Button title="unpinChatMessage" onPress={runUnpin} />
+        <Button title="sendChatAction (typing)" onPress={runChatAction} />
+        <Button title="createForumTopic" onPress={runCreateTopic} />
         <Button title="joinChat" onPress={runJoinChat} />
         <Button title="leaveChat" onPress={runLeaveChat} />
       </View>

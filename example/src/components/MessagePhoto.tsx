@@ -61,14 +61,8 @@ const MessagePhoto: React.FC<Props> = ({photo, caption, maxWidth}) => {
     if (!fileId) return;
     if (size?.photo?.local?.is_downloading_completed) return;
     if (size?.photo?.local?.can_be_downloaded === false) return;
-    TdLib.td_json_client_send({
-      '@type': 'downloadFile',
-      file_id: fileId,
-      priority: 1,
-      offset: 0,
-      limit: 0,
-      synchronous: false,
-    }).catch(() => {});
+    // Resolves once the download starts; the file arrives through updateFile.
+    TdLib.downloadFile(fileId, {synchronous: false}).catch(() => {});
   }, [fileId, size]);
 
   useTdUpdate('updateFile', data => {

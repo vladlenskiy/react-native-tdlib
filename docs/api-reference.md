@@ -1,6 +1,8 @@
 # API Reference
 
-All methods return `Promise`. Legacy methods resolve with a JSON string; newer methods resolve with a typed `{raw: string}` wrapper (`TdRawResult`) and in some cases extra structured fields.
+All methods return `Promise`. Legacy methods resolve with a JSON string; newer methods resolve with a typed `{raw: string}` wrapper (`TdRawResult`) and in some cases extra structured fields. The methods added in 3.2.0 resolve with TDLib's result as a JSON string, like `invoke`, or with `true` when TDLib answers `ok`.
+
+Methods with an `options` argument take a plain object. It can be left out or `null`, unknown keys are ignored, and a missing or `null` option takes its default. Anything else in its place (a number, a string, an array, a boolean) rejects `INVALID_INPUT` with `options must be an object` and nothing is sent, so `sendPhoto(chatId, path, replyToMessageId)` fails instead of sending without the reply: write `sendPhoto(chatId, path, {replyToMessageId})`.
 
 The authoritative contract is [`index.d.ts`](../index.d.ts). This page is a readable overview grouped by purpose.
 
@@ -22,7 +24,7 @@ Some codes come from one platform only, or from one method:
 | `code` | Platform | When |
 |---|---|---|
 | `CLIENT_CLOSED` | iOS | The client closed (after `logout`, `destroy` or a failed `startTdLib`) while the request was still waiting for TDLib. Any pending request can get it. On Android TDLib answers such requests itself, so they reject with a numeric TDLib code. |
-| `TDLIB_TIMEOUT` | iOS | TDLib did not answer within 60 s. Any wrapped method except `downloadFile` and `downloadFileByRemoteId` can get it, and so can `invoke` except for a `downloadFile` request with `synchronous: true`. Android has no general timeout. |
+| `TDLIB_TIMEOUT` | iOS | TDLib did not answer within 60 s. Any wrapped method except a synchronous `downloadFile` (the default) and `downloadFileByRemoteId` can get it, and so can `invoke` except for a `downloadFile` request with `synchronous: true`. Android has no general timeout. |
 | `GET_CHATS_TIMEOUT`, `SEARCHCHATS_TIMEOUT` | Android | `getChats` / `searchChats` did not get the details of every chat within 10 s. |
 | `RECEIVE_LOOP_ACTIVE`, `RECEIVE_ERROR` | both | `td_json_client_receive`, see [Low-level JSON client](#low-level-json-client). |
 | `*_EXCEPTION`, `*_ERROR` and similar | both | An unexpected native exception or a JSON conversion failure. The names differ between platforms; treat them as internal errors. |
@@ -97,6 +99,75 @@ interface UserDetails {
 | `getMessageThread` | `(chatId, messageId)` | `Promise<TdRawResult>` |
 | `getMessageThreadHistory` | `(chatId, threadId, fromMessageId, offset, limit)` | `Promise<TdRawResult>` |
 | `deleteMessages` | `(chatId, messageIds, revoke?)` | `Promise<boolean>` — deletes one or more messages; `revoke` defaults to `true` (delete for everyone when TDLib allows it). |
+| `editMessageText` | `(chatId, messageId, text)` | `Promise<string>` — the edited `message` JSON. `text` is plain text (no entities) and must not be empty. Check `messageProperties.can_be_edited` (via `invoke({'@type': 'getMessageProperties', …})`) before offering the edit. |
+| `editMessageCaption` | `(chatId, messageId, caption)` | `Promise<string>` — the edited `message` JSON. `caption` is plain text; `""` removes the caption. |
+| `forwardMessages` | `(chatId, fromChatId, messageIds, options?)` | `Promise<string>` — `messages` JSON, in the order of `messageIds`; a message that could not be forwarded is `null` there. `messageIds` is a non-empty array of at most 100 ids in increasing order. Options below. |
+| `pinChatMessage` | `(chatId, messageId, options?)` | `Promise<true>` — options below. |
+| `unpinChatMessage` | `(chatId, messageId)` | `Promise<true>` |
+| `sendChatAction` | `(chatId, action)` | `Promise<true>` — shows an action such as "typing…" to the chat. See below. |
+| `searchChatMessages` | `(chatId, query, options?)` | `Promise<string>` — `foundChatMessages` JSON (`total_count`, `messages`, `next_from_message_id`). See below. |
+
+`forwardMessages` options:
+
+| Option | Default | |
+|---|---|---|
+| `sendCopy` | `false` | Send copies without a link to the original sender. |
+| `removeCaption` | `false` | Drop media captions of the copies. Only with `sendCopy`. |
+
+`pinChatMessage` options:
+
+| Option | Default | |
+|---|---|---|
+| `disableNotification` | `false` | Pin silently. Telegram never notifies in channels and private chats. |
+| `onlyForSelf` | `false` | Pin only for the current user. Private chats only. |
+
+`sendChatAction` takes one of `typing`, `recordingVideo`, `uploadingVideo`, `recordingVoiceNote`, `uploadingVoiceNote`, `uploadingPhoto`, `uploadingDocument`, `choosingSticker`, `choosingLocation`, `choosingContact` or `cancel`, which map to `chatActionTyping` … `chatActionCancel`. The `uploading*` actions are sent with progress 0. Any other name rejects `INVALID_INPUT` with the list of valid names. The action is sent to the whole chat (no forum topic). Telegram shows it for about 5 s, so repeat it while the user keeps typing and send `cancel` when they stop.
+
+`searchChatMessages` returns the newest messages first and needs the message database, which `startTdLib` turns on. `query` can be `""`: with a `filter` that lists, say, every photo of the chat. Options:
+
+| Option | Default | |
+|---|---|---|
+| `fromMessageId` | `0` | Message to start from; `0` starts from the newest. For the next page pass the result's `next_from_message_id` (it is `0` at the end). |
+| `offset` | `0` | `0` starts at `fromMessageId`; a negative value also returns `-offset` newer messages. |
+| `limit` | `50` | Clamped to 1..100. With a negative `offset` it must be greater than `-offset`. TDLib may return fewer. |
+| `filter` | none | A `SearchMessagesFilter` type name such as `"searchMessagesFilterDocument"`, or the same without the prefix (`"document"`). Any filter TDLib defines is accepted. `unreadMention`, `unreadReaction` and `unreadPollVote` need an empty `query` (TDLib rejects `400` otherwise), and `failedToSend` only finds messages in the local database. An unknown name rejects `INVALID_INPUT`. |
+
+## Sending media
+
+| Method | Signature | Returns |
+|---|---|---|
+| `sendPhoto` | `(chatId, path, options?)` | `Promise<string>` — the `message` JSON. |
+| `sendVideo` | `(chatId, path, options?)` | `Promise<string>` — the `message` JSON. |
+| `sendDocument` | `(chatId, path, options?)` | `Promise<string>` — the `message` JSON. |
+| `sendVoiceNote` | `(chatId, path, options?)` | `Promise<string>` — the `message` JSON. The file must be Opus in an OGG container with one channel, or MP3 or M4A. No waveform is sent. |
+
+`path` is a local file path (`inputFileLocal`); an empty or missing `path` rejects `INVALID_INPUT`. **On Android a `content://` URI from a picker is not a path**: copy it to a file in the app's cache first and pass that file's path. A `file://` prefix is not part of the path either.
+
+Like `sendMessage`, these resolve with a message that is still being sent: `sending_state` is set and `id` is temporary. TDLib uploads the file, then sends `updateMessageSendSucceeded` (with `old_message_id` and the final message) or `updateMessageSendFailed`. Upload progress comes as `updateFile` for the message's file.
+
+| Option | Methods | |
+|---|---|---|
+| `caption` | all | Plain text, no entities. Leave out for no caption. |
+| `replyToMessageId` | all | A message in the same chat to reply to. `0` or left out for none. |
+| `width`, `height` | photo, video | Size in pixels, if known. |
+| `duration` | video, voice note | Length in seconds. |
+| `supportsStreaming` | video | The video can play while it downloads. Default `false`. |
+| `hasSpoiler` | photo, video | Cover the media with a spoiler. Default `false`. |
+| `disableContentTypeDetection` | document | Keep the file a document even when Telegram could show it as media. Default `false`. |
+
+## Forum topics
+
+| Method | Signature | Returns |
+|---|---|---|
+| `getForumTopics` | `(chatId, options?)` | `Promise<string>` — `forumTopics` JSON (`total_count`, `topics`, `next_offset_date`, `next_offset_message_id`, `next_offset_forum_topic_id`). |
+| `getForumTopicHistory` | `(chatId, forumTopicId, options?)` | `Promise<string>` — `messages` JSON, newest first. |
+| `createForumTopic` | `(chatId, name, options?)` | `Promise<string>` — `forumTopicInfo` JSON; its `forum_topic_id` is the new topic. `name` is 1-128 characters. Needs the `can_manage_topics` admin right or the `can_create_topics` member right. |
+
+`getForumTopics` options: `query` (search topic names, default all), `limit` (default 100, clamped to 1..100), and `offsetDate`, `offsetMessageId`, `offsetForumTopicId` for the next page: pass the three `next_offset_*` values of the previous result. TDLib may return fewer topics than `limit`.
+
+`getForumTopicHistory` options: `fromMessageId` (default `0`, the newest message), `offset` (default `0`, or -99..-1 to also get `-offset` newer messages) and `limit` (default 50, clamped to 1..100; with a negative `offset` it must be at least `-offset`).
+
+`createForumTopic` takes `iconColor`, one of `0x6FB9F0`, `0xFFD67E`, `0xCB86DB`, `0x8EEE98`, `0xFF93B2` or `0xFB6F5F`. Another value rejects `INVALID_INPUT`. Without it Telegram picks the color.
 
 ## Comments (channel / forum threads)
 
@@ -143,11 +214,22 @@ no position lookup for channel comments; page through
 
 | Method | Signature | Returns |
 |---|---|---|
-| `downloadFile` | `(fileId)` | `Promise<TdRawResult>` — **synchronous**; waits for the whole file, with no timeout. For UI avatars/previews prefer fire-and-forget via `td_json_client_send` — see the [Cookbook](./cookbook.md#downloading-files-fire-and-forget). |
+| `downloadFile` | `(fileId, options?)` | `Promise<TdRawResult>` — `raw` is the `file` JSON. By default **synchronous**: waits for the whole file, with no timeout. With `synchronous: false` it resolves as soon as TDLib started the download and progress arrives as `updateFile`; see the [Cookbook](./cookbook.md#downloading-files-in-the-background). Options below. |
 | `downloadFileByRemoteId` | `(remoteId)` | `Promise<TdRawResult>` — synchronous like `downloadFile`, with no timeout. |
 | `cancelDownloadFile` | `(fileId, onlyIfPending)` | `Promise<TdRawResult>` |
 | `cancelDownloadByRemoteId` | `(remoteId, onlyIfPending)` | `Promise<TdCancelDownloadByRemoteIdResult>` |
 | `getFile` | `(fileId)` | `Promise<TdRawResult>` |
+
+`downloadFile` options:
+
+| Option | Default | |
+|---|---|---|
+| `priority` | `1` | 1 (lowest) to 32. Higher priority files download first. A value outside 1..32 rejects `INVALID_INPUT`. |
+| `synchronous` | `true` | `true` resolves when the download finished, failed or was canceled. `false` resolves at once with the file's current state. On iOS only `false` is subject to the 60 s request timeout. |
+| `offset` | `0` | Byte offset to start from. |
+| `limit` | `0` | Bytes to download from `offset`; `0` downloads to the end. |
+
+A pending synchronous `downloadFile` also resolves when another `downloadFile` for the same file asks for a different `offset` or `limit`.
 
 ## Options
 

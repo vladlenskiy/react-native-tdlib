@@ -34,16 +34,16 @@ const chats = JSON.parse(await TdLib.getChats(25));
 await TdLib.sendMessage(chatId, 'Hello');
 await TdLib.sendMessage(chatId, 'Replying', messageId);
 
-// Reactions
-await TdLib.addMessageReaction(chatId, messageId, '❤️');
-await TdLib.removeMessageReaction(chatId, messageId, '❤️');`;
+// Send a photo, edit, forward
+await TdLib.sendPhoto(chatId, '/path/to/photo.jpg', { caption: 'Sunset' });
+await TdLib.editMessageText(chatId, messageId, 'Fixed typo');
+await TdLib.forwardMessages(otherChatId, chatId, [messageId]);
 
-const FILES_CODE = `TdLib.td_json_client_send({
-  '@type': 'downloadFile',
-  file_id: fileId,
-  priority: 1,
-  synchronous: false,
-});
+// Reactions
+await TdLib.addMessageReaction(chatId, messageId, '❤️');`;
+
+const FILES_CODE = `// Resolves as soon as the download starts
+await TdLib.downloadFile(fileId, { synchronous: false });
 
 emitter.addListener('tdlib-update', e => {
   if (e.type !== 'updateFile') return;
@@ -54,11 +54,7 @@ emitter.addListener('tdlib-update', e => {
 });`;
 
 const TYPING_CODE = `// Tell the server you're typing
-TdLib.td_json_client_send({
-  '@type': 'sendChatAction',
-  chat_id: chatId,
-  action: { '@type': 'chatActionTyping' },
-});
+TdLib.sendChatAction(chatId, 'typing');
 
 // Render "someone is typing…" for incoming actions
 emitter.addListener('tdlib-update', e => {
@@ -138,9 +134,9 @@ export function Features() {
             title="Load, send, react — one-liners on both platforms."
             body={
               <>
-                All 55 methods — chats, messages, reactions, replies, files,
-                options, users — are wrapped, typed, and tested on iOS and
-                Android. Same signatures, same error codes, same JSON shapes.
+                All 69 methods — chats, messages, media, forum topics,
+                reactions, replies, files, options, users — are wrapped, typed,
+                and tested on iOS and Android. Same signatures, same error codes, same JSON shapes.
               </>
             }
             code={MESSAGES_CODE}
@@ -151,9 +147,9 @@ export function Features() {
             title="Stream downloads, render thumbnails while you wait."
             body={
               <>
-                Kick off downloads fire-and-forget via{" "}
-                <span className="font-mono text-foreground">td_json_client_send</span>{" "}
-                so the bridge stays free. Watch{" "}
+                Start a download with{" "}
+                <span className="font-mono text-foreground">synchronous: false</span>{" "}
+                and the call returns at once, so nothing waits on the bridge. Watch{" "}
                 <span className="font-mono text-foreground">updateFile</span> for
                 progress and render the TDLib-provided mini-thumbnail until the
                 full image arrives.
@@ -166,8 +162,8 @@ export function Features() {
             title="Broadcast and display typing in real time."
             body={
               <>
-                Send{" "}
-                <span className="font-mono text-foreground">chatActionTyping</span>
+                Call{" "}
+                <span className="font-mono text-foreground">sendChatAction(chatId, &apos;typing&apos;)</span>
                 {" "}
                 while the user is in the input field. Read{" "}
                 <span className="font-mono text-foreground">updateChatAction</span>{" "}
@@ -197,7 +193,7 @@ export function Features() {
             title="The whole TDLib surface is one call away."
             body={
               <>
-                55 methods are wrapped with typed signatures. Everything else —{" "}
+                69 methods are wrapped with typed signatures. Everything else —{" "}
                 <span className="font-mono text-foreground">setChatTitle</span>,{" "}
                 <span className="font-mono text-foreground">searchMessages</span>,{" "}
                 <span className="font-mono text-foreground">setProfilePhoto</span>,

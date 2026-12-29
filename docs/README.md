@@ -5,7 +5,7 @@ Full docs for [`react-native-tdlib`](https://github.com/vladlenskiy/react-native
 ## Guides
 
 - **[Getting Started](./getting-started.md)** — install, initialize, drive the auth state machine.
-- **[Cookbook](./cookbook.md)** — practical recipes for messages, reactions, files, typing, options.
+- **[Cookbook](./cookbook.md)** — practical recipes for messages, media, editing, forwarding, search, forum topics, reactions, files, typing, options.
 - **[Events](./events.md)** — the `tdlib-update` stream and cheatsheet of update types you care about.
 - **[Platform Parity](./platform-parity.md)** — how iOS and Android stay in sync.
 - **[Contributing](./contributing.md)** — local dev, testing, release.
