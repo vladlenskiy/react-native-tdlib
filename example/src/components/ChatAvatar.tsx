@@ -45,17 +45,10 @@ const ChatAvatar: React.FC<Props> = ({id, title, photo, size}) => {
     if (smallFile?.local?.is_downloading_completed) return;
     if (smallFile?.local?.can_be_downloaded === false) return;
 
-    // Fire-and-forget. The library's TdLib.downloadFile uses synchronous=true,
-    // which would keep a native promise pending until the file arrives —
-    // causing a pending-callback storm for a long chat list.
-    TdLib.td_json_client_send({
-      '@type': 'downloadFile',
-      file_id: fileId,
-      priority: 1,
-      offset: 0,
-      limit: 0,
-      synchronous: false,
-    }).catch(() => {});
+    // synchronous: false resolves as soon as the download starts, so a long
+    // chat list does not keep a native promise pending per avatar. The file
+    // arrives through updateFile below.
+    TdLib.downloadFile(fileId, {synchronous: false}).catch(() => {});
   }, [fileId, smallFile]);
 
   useTdUpdate('updateFile', data => {

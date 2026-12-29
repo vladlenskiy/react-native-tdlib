@@ -66,6 +66,86 @@ await TdLib.sendMessage(chatId, 'Hello');
 await TdLib.sendMessage(chatId, 'Replying to a specific message', messageId);
 ```
 
+## Sending a photo or a document
+
+`sendPhoto`, `sendVideo`, `sendDocument` and `sendVoiceNote` take a local file path:
+
+```ts
+const sent = JSON.parse(
+  await TdLib.sendPhoto(chatId, '/path/to/photo.jpg', {
+    caption: 'Sunset',
+    width: 1280,
+    height: 960,
+  }),
+);
+
+await TdLib.sendDocument(chatId, '/path/to/report.pdf', {
+  caption: 'Q3 report',
+  replyToMessageId: messageId,
+});
+```
+
+The resolved message is still uploading: `sent.sending_state` is set and `sent.id` is temporary. Watch for the final message:
+
+```ts
+emitter.addListener('tdlib-update', e => {
+  if (e.type === 'updateMessageSendSucceeded') {
+    const {old_message_id, message} = JSON.parse(e.raw);
+    if (old_message_id === sent.id) markSent(message.id);
+  } else if (e.type === 'updateMessageSendFailed') {
+    const {old_message_id, error} = JSON.parse(e.raw);
+    if (old_message_id === sent.id) markFailed(error.message);
+  }
+});
+```
+
+On Android a document picker returns a `content://` URI, which TDLib cannot read. Copy it into the app's cache first (for example with `react-native-fs` or `expo-file-system`) and pass the copy's path. Strip a `file://` prefix as well.
+
+## Editing a message
+
+```ts
+await TdLib.editMessageText(chatId, messageId, 'Fixed typo');
+await TdLib.editMessageCaption(chatId, photoMessageId, 'New caption');
+await TdLib.editMessageCaption(chatId, photoMessageId, ''); // remove the caption
+```
+
+Both resolve with the edited message JSON. Only some messages can be edited; ask TDLib first:
+
+```ts
+const props = JSON.parse(
+  await TdLib.invoke({
+    '@type': 'getMessageProperties',
+    chat_id: chatId,
+    message_id: messageId,
+  }),
+);
+if (props.can_be_edited) showEditButton();
+```
+
+## Forwarding messages
+
+```ts
+const result = JSON.parse(
+  await TdLib.forwardMessages(targetChatId, sourceChatId, [101, 102, 105]),
+);
+const failed = result.messages.filter(m => m === null).length;
+
+// Send copies without the "Forwarded from" header and without captions:
+await TdLib.forwardMessages(targetChatId, sourceChatId, [101], {
+  sendCopy: true,
+  removeCaption: true,
+});
+```
+
+Pass the ids in increasing order, at most 100 per call.
+
+## Pinning a message
+
+```ts
+await TdLib.pinChatMessage(chatId, messageId, {disableNotification: true});
+await TdLib.unpinChatMessage(chatId, messageId);
+```
+
 ## Reactions
 
 ```ts
@@ -80,15 +160,25 @@ Watch `updateMessageInteractionInfo` to keep local state in sync when others rea
 
 ## Typing indicator
 
-Outgoing — fire occasionally while the user types in your input:
+Outgoing — Telegram shows the action for about 5 s, so repeat it every few seconds while the user types, and cancel it when they stop or send:
 
 ```ts
-TdLib.td_json_client_send({
-  '@type': 'sendChatAction',
-  chat_id: chatId,
-  action: {'@type': 'chatActionTyping'},
-});
+let lastTyping = 0;
+function onChangeText(text: string) {
+  const now = Date.now();
+  if (text.length > 0 && now - lastTyping > 4000) {
+    lastTyping = now;
+    TdLib.sendChatAction(chatId, 'typing').catch(() => {});
+  }
+}
+
+function onSend() {
+  lastTyping = 0;
+  TdLib.sendChatAction(chatId, 'cancel').catch(() => {});
+}
 ```
+
+Other actions: `recordingVideo`, `uploadingVideo`, `recordingVoiceNote`, `uploadingVoiceNote`, `uploadingPhoto`, `uploadingDocument`, `choosingSticker`, `choosingLocation`, `choosingContact`.
 
 Incoming — subscribe to `updateChatAction` and show "typing…" in the chat header:
 
@@ -103,35 +193,41 @@ emitter.addListener('tdlib-update', e => {
 
 TDLib sends `chatActionCancel` to clear; also apply a ~5s timeout as a safety net.
 
-## Downloading files (fire-and-forget)
+## Downloading files in the background
 
-`TdLib.downloadFile(id)` waits for the download to complete before resolving — fine for one-off downloads, bad for long chat lists with 25+ avatars (blocks the bridge).
+`TdLib.downloadFile(id)` waits for the download to complete before resolving. That suits a one-off download, but a chat list with 25+ avatars would keep a pending promise per file.
 
-For UI previews, start the download and listen for progress:
+For UI previews, subscribe to `updateFile` first, then start the download with `synchronous: false`. Subscribing after the `await` can miss the updates that arrive in between, including the last one for a small file.
 
 ```ts
-TdLib.td_json_client_send({
-  '@type': 'downloadFile',
-  file_id: fileId,
-  priority: 1,
-  offset: 0,
-  limit: 0,
-  synchronous: false,
-});
+const showFile = file => {
+  setProgress(file.local.downloaded_size / (file.size || file.expected_size || 1));
+  if (!file.local.is_downloading_completed) return false;
+  const uri = file.local.path.startsWith('file://')
+    ? file.local.path
+    : `file://${file.local.path}`;
+  setLocalPath(uri); // <Image source={{uri}} />
+  return true;
+};
 
-emitter.addListener('tdlib-update', e => {
+const subscription = emitter.addListener('tdlib-update', e => {
   if (e.type !== 'updateFile') return;
   const {file} = JSON.parse(e.raw);
-  if (file.id === fileId && file.local?.is_downloading_completed) {
-    const uri = file.local.path.startsWith('file://')
-      ? file.local.path
-      : `file://${file.local.path}`;
-    setLocalPath(uri); // <Image source={{uri}} />
-  }
+  if (file.id === fileId && showFile(file)) subscription.remove();
 });
+
+try {
+  const {raw} = await TdLib.downloadFile(fileId, {synchronous: false, priority: 16});
+  const started = JSON.parse(raw); // the file as TDLib has it right now
+  // An already local file may get no updateFile at all.
+  if (showFile(started)) subscription.remove();
+} catch (e) {
+  subscription.remove();
+  throw e;
+}
 ```
 
-To learn whether the download started, send the same request with `invoke` instead: it resolves at once with the `file` object (`synchronous: false` does not wait for the data) and rejects when TDLib refuses, for example for an unknown `file_id`. Progress still arrives as `updateFile`.
+The call resolves as soon as TDLib accepted the download and rejects when TDLib refuses, for example for an unknown file id. If the file is already local, `started.local.is_downloading_completed` is `true` and no `updateFile` may follow, which is why the code checks `started` too. `priority` goes from 1 (default) to 32; give visible items a higher one. `offset` and `limit` download a byte range, for example the start of a video.
 
 ## Showing a photo bubble
 
@@ -169,6 +265,55 @@ const results = JSON.parse(raw); // array of full chat objects
 
 Use `searchPublicChat(username)` for exact `@username` lookups.
 
+## Searching inside a chat
+
+```ts
+const found = JSON.parse(await TdLib.searchChatMessages(chatId, 'invoice'));
+console.log(found.total_count, found.messages.length);
+
+// A "Files" tab: every document, newest first, 30 per page.
+let from = 0;
+async function nextPage() {
+  const page = JSON.parse(
+    await TdLib.searchChatMessages(chatId, '', {
+      filter: 'document',
+      fromMessageId: from,
+      limit: 30,
+    }),
+  );
+  from = page.next_from_message_id; // 0 when there is nothing more
+  return page.messages;
+}
+```
+
+`filter` takes the short name (`photoAndVideo`, `url`, `voiceNote`, `pinned`, …) or the full `searchMessagesFilter…` type.
+
+## Forum topics
+
+```ts
+// List topics, page by page.
+let offsets = {};
+const page = JSON.parse(await TdLib.getForumTopics(chatId, {limit: 50, ...offsets}));
+const topics = page.topics.map(t => t.info); // forum_topic_id, name, icon, …
+offsets = {
+  offsetDate: page.next_offset_date,
+  offsetMessageId: page.next_offset_message_id,
+  offsetForumTopicId: page.next_offset_forum_topic_id,
+};
+
+// Read one topic.
+const history = JSON.parse(
+  await TdLib.getForumTopicHistory(chatId, topics[0].forum_topic_id, {limit: 30}),
+);
+
+// Create a topic (needs the right to manage or create topics).
+const info = JSON.parse(
+  await TdLib.createForumTopic(chatId, 'Releases', {iconColor: 0x8eee98}),
+);
+```
+
+The icon color must be one of `0x6FB9F0`, `0xFFD67E`, `0xCB86DB`, `0x8EEE98`, `0xFF93B2`, `0xFB6F5F`. To write into a topic, pass `info.forum_topic_id` as the `threadId` of `addComment`.
+
 ## Executing synchronous TDLib functions
 
 Some TDLib functions are pure helpers that run synchronously and don't need a login. Use `td_json_client_execute`; it still needs a client, so call `startTdLib` (or `td_json_client_create`) first:
@@ -205,13 +350,15 @@ await TdLib.invoke({
 
 const found = JSON.parse(
   await TdLib.invoke({
-    '@type': 'searchChatMessages',
-    chat_id: chatId,
+    '@type': 'searchMessages',
+    chat_list: null,
     query: 'invoice',
-    from_message_id: 0,
-    offset: 0,
+    offset: '',
     limit: 20,
     filter: {'@type': 'searchMessagesFilterDocument'},
+    chat_type_filter: null,
+    min_date: 0,
+    max_date: 0,
   }),
 );
 console.log(found.total_count, found.messages.length);

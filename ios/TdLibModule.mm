@@ -123,6 +123,153 @@ static void TdLibRejectInvalidInput(RCTPromiseRejectBlock reject, NSString *mess
     reject(@"INVALID_INPUT", message, nil);
 }
 
+// ==================== Option Helpers ====================
+
+static BOOL TdLibIsMissing(id value) {
+    return value == nil || value == (id)[NSNull null];
+}
+
+// JS booleans arrive as CFBoolean NSNumbers, JS numbers as other NSNumbers.
+static BOOL TdLibIsBoolean(id value) {
+    return [value isKindOfClass:[NSNumber class]] &&
+        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+// Truncates to an int32 TDLib field, saturating instead of overflowing.
+static int TdLibInt(double value) {
+    if (value >= INT32_MAX) return INT32_MAX;
+    if (value <= INT32_MIN) return INT32_MIN;
+    return (int)value;
+}
+
+// The options object of a typed method. A missing one counts as {}; anything
+// that is not an object rejects with INVALID_INPUT and returns nil.
+static NSDictionary *TdLibOptions(id options, RCTPromiseRejectBlock reject) {
+    if (TdLibIsMissing(options)) return @{};
+    if ([options isKindOfClass:[NSDictionary class]]) return options;
+    TdLibRejectInvalidInput(reject, @"options must be an object");
+    return nil;
+}
+
+// Option readers. A missing, null or undefined option gives the default and
+// unknown keys are ignored. A value of the wrong type rejects with
+// INVALID_INPUT and returns NO.
+static BOOL TdLibOptionNumber(NSDictionary *options, NSString *key, double defaultValue,
+                              double *out, RCTPromiseRejectBlock reject) {
+    id value = options[key];
+    if (TdLibIsMissing(value)) {
+        *out = defaultValue;
+        return YES;
+    }
+    if (![value isKindOfClass:[NSNumber class]] || TdLibIsBoolean(value) || !isfinite([value doubleValue])) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"options.%@ must be a number", key]);
+        return NO;
+    }
+    *out = [value doubleValue];
+    return YES;
+}
+
+static BOOL TdLibOptionBool(NSDictionary *options, NSString *key, BOOL defaultValue,
+                            BOOL *out, RCTPromiseRejectBlock reject) {
+    id value = options[key];
+    if (TdLibIsMissing(value)) {
+        *out = defaultValue;
+        return YES;
+    }
+    if (!TdLibIsBoolean(value)) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"options.%@ must be a boolean", key]);
+        return NO;
+    }
+    *out = [value boolValue];
+    return YES;
+}
+
+// Gives nil for a missing string option.
+static BOOL TdLibOptionString(NSDictionary *options, NSString *key,
+                              NSString **out, RCTPromiseRejectBlock reject) {
+    id value = options[key];
+    if (TdLibIsMissing(value)) {
+        *out = nil;
+        return YES;
+    }
+    if (![value isKindOfClass:[NSString class]]) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"options.%@ must be a string", key]);
+        return NO;
+    }
+    *out = value;
+    return YES;
+}
+
+// ==================== TDLib Object Builders ====================
+
+// Plain text without entities.
+static NSDictionary *TdLibFormattedText(NSString *text) {
+    return @{@"@type": @"formattedText", @"text": text};
+}
+
+static NSDictionary *TdLibLocalFile(NSString *path) {
+    return @{@"@type": @"inputFileLocal", @"path": path};
+}
+
+// Accepts "photo", "Photo" or "searchMessagesFilterPhoto". nil if unknown.
+static NSString *TdLibSearchMessagesFilterType(NSString *name) {
+    static NSSet<NSString *> *filters;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        filters = [NSSet setWithArray:@[
+            @"searchMessagesFilterEmpty",
+            @"searchMessagesFilterAnimation",
+            @"searchMessagesFilterAudio",
+            @"searchMessagesFilterDocument",
+            @"searchMessagesFilterPhoto",
+            @"searchMessagesFilterPoll",
+            @"searchMessagesFilterVideo",
+            @"searchMessagesFilterVoiceNote",
+            @"searchMessagesFilterPhotoAndVideo",
+            @"searchMessagesFilterUrl",
+            @"searchMessagesFilterChatPhoto",
+            @"searchMessagesFilterVideoNote",
+            @"searchMessagesFilterVoiceAndVideoNote",
+            @"searchMessagesFilterMention",
+            @"searchMessagesFilterUnreadMention",
+            @"searchMessagesFilterUnreadReaction",
+            @"searchMessagesFilterUnreadPollVote",
+            @"searchMessagesFilterFailedToSend",
+            @"searchMessagesFilterPinned"
+        ]];
+    });
+    if (name.length == 0) return nil;
+    NSString *type = name;
+    if (![name hasPrefix:@"searchMessagesFilter"]) {
+        NSString *first = [[name substringToIndex:1] uppercaseString];
+        type = [@"searchMessagesFilter" stringByAppendingString:[first stringByAppendingString:[name substringFromIndex:1]]];
+    }
+    return [filters containsObject:type] ? type : nil;
+}
+
+static NSArray<NSString *> *TdLibChatActionNames(void) {
+    return @[@"typing", @"recordingVideo", @"uploadingVideo", @"recordingVoiceNote",
+             @"uploadingVoiceNote", @"uploadingPhoto", @"uploadingDocument",
+             @"choosingSticker", @"choosingLocation", @"choosingContact", @"cancel"];
+}
+
+// Maps "typing" to chatActionTyping and so on. nil if unknown.
+static NSDictionary *TdLibChatAction(NSString *name) {
+    if (![TdLibChatActionNames() containsObject:name]) return nil;
+    NSString *type = [@"chatAction" stringByAppendingString:
+        [[[name substringToIndex:1] uppercaseString] stringByAppendingString:[name substringFromIndex:1]]];
+    // The uploading actions carry a progress; this module always sends 0.
+    if ([name hasPrefix:@"uploading"]) {
+        return @{@"@type": type, @"progress": @0};
+    }
+    return @{@"@type": type};
+}
+
+// Colors TDLib accepts for a forum topic icon (CreateForumTopic javadoc).
+static NSArray<NSNumber *> *TdLibForumTopicColors(void) {
+    return @[@0x6FB9F0, @0xFFD67E, @0xCB86DB, @0x8EEE98, @0xFF93B2, @0xFB6F5F];
+}
+
 // TdLibModule is a TurboModule (New Architecture only from 3.0.0 on). The
 // protocol and the JSI class are generated by codegen from src/NativeTdLib.ts.
 // Conformance is declared here rather than in TdLibModule.h so the public
@@ -1716,6 +1863,460 @@ RCT_EXPORT_METHOD(getAddedReactions:(double)chatId
     [self sendTdLibRequestWithRawResult:request resolve:resolve reject:reject];
 }
 
+// ==================== Media Messages ====================
+
+// Sends `content` with sendMessage, adding the plain-text caption and the
+// reply as sendMessage does. Resolves with TDLib's Message JSON (the pending
+// message; updateMessageSendSucceeded follows when the upload is done).
+- (void)sendMediaMessage:(double)chatId
+                 content:(NSMutableDictionary *)content
+                 caption:(NSString *)caption
+        replyToMessageId:(double)replyToMessageId
+                 resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject {
+    if (caption.length > 0) {
+        content[@"caption"] = TdLibFormattedText(caption);
+    }
+    NSMutableDictionary *request = [@{
+        @"@type": @"sendMessage",
+        @"chat_id": @((long long)chatId),
+        @"input_message_content": content
+    } mutableCopy];
+    if (replyToMessageId > 0) {
+        request[@"reply_to"] = @{
+            @"@type": @"inputMessageReplyToMessage",
+            @"message_id": @((long long)replyToMessageId)
+        };
+    }
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(sendPhoto:(double)chatId
+                  path:(NSString *)path
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(path)) {
+        TdLibRejectInvalidInput(reject, @"path must be a non-empty string");
+        return;
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    NSString *caption;
+    double replyToMessageId, width, height;
+    BOOL hasSpoiler;
+    if (!TdLibOptionString(opts, @"caption", &caption, reject) ||
+        !TdLibOptionNumber(opts, @"replyToMessageId", 0, &replyToMessageId, reject) ||
+        !TdLibOptionNumber(opts, @"width", 0, &width, reject) ||
+        !TdLibOptionNumber(opts, @"height", 0, &height, reject) ||
+        !TdLibOptionBool(opts, @"hasSpoiler", NO, &hasSpoiler, reject)) {
+        return;
+    }
+    NSMutableDictionary *content = [@{
+        @"@type": @"inputMessagePhoto",
+        @"photo": @{
+            @"@type": @"inputPhoto",
+            @"photo": TdLibLocalFile(path),
+            @"width": @(TdLibInt(width)),
+            @"height": @(TdLibInt(height))
+        },
+        @"has_spoiler": @(hasSpoiler)
+    } mutableCopy];
+    [self sendMediaMessage:chatId content:content caption:caption
+          replyToMessageId:replyToMessageId resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(sendVideo:(double)chatId
+                  path:(NSString *)path
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(path)) {
+        TdLibRejectInvalidInput(reject, @"path must be a non-empty string");
+        return;
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    NSString *caption;
+    double replyToMessageId, duration, width, height;
+    BOOL supportsStreaming, hasSpoiler;
+    if (!TdLibOptionString(opts, @"caption", &caption, reject) ||
+        !TdLibOptionNumber(opts, @"replyToMessageId", 0, &replyToMessageId, reject) ||
+        !TdLibOptionNumber(opts, @"duration", 0, &duration, reject) ||
+        !TdLibOptionNumber(opts, @"width", 0, &width, reject) ||
+        !TdLibOptionNumber(opts, @"height", 0, &height, reject) ||
+        !TdLibOptionBool(opts, @"supportsStreaming", NO, &supportsStreaming, reject) ||
+        !TdLibOptionBool(opts, @"hasSpoiler", NO, &hasSpoiler, reject)) {
+        return;
+    }
+    NSMutableDictionary *content = [@{
+        @"@type": @"inputMessageVideo",
+        @"video": @{
+            @"@type": @"inputVideo",
+            @"video": TdLibLocalFile(path),
+            @"duration": @(TdLibInt(duration)),
+            @"width": @(TdLibInt(width)),
+            @"height": @(TdLibInt(height)),
+            @"supports_streaming": @(supportsStreaming)
+        },
+        @"has_spoiler": @(hasSpoiler)
+    } mutableCopy];
+    [self sendMediaMessage:chatId content:content caption:caption
+          replyToMessageId:replyToMessageId resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(sendDocument:(double)chatId
+                  path:(NSString *)path
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(path)) {
+        TdLibRejectInvalidInput(reject, @"path must be a non-empty string");
+        return;
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    NSString *caption;
+    double replyToMessageId;
+    BOOL disableContentTypeDetection;
+    if (!TdLibOptionString(opts, @"caption", &caption, reject) ||
+        !TdLibOptionNumber(opts, @"replyToMessageId", 0, &replyToMessageId, reject) ||
+        !TdLibOptionBool(opts, @"disableContentTypeDetection", NO, &disableContentTypeDetection, reject)) {
+        return;
+    }
+    NSMutableDictionary *content = [@{
+        @"@type": @"inputMessageDocument",
+        @"document": @{
+            @"@type": @"inputDocument",
+            @"document": TdLibLocalFile(path),
+            @"disable_content_type_detection": @(disableContentTypeDetection)
+        }
+    } mutableCopy];
+    [self sendMediaMessage:chatId content:content caption:caption
+          replyToMessageId:replyToMessageId resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(sendVoiceNote:(double)chatId
+                  path:(NSString *)path
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(path)) {
+        TdLibRejectInvalidInput(reject, @"path must be a non-empty string");
+        return;
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    NSString *caption;
+    double replyToMessageId, duration;
+    if (!TdLibOptionString(opts, @"caption", &caption, reject) ||
+        !TdLibOptionNumber(opts, @"replyToMessageId", 0, &replyToMessageId, reject) ||
+        !TdLibOptionNumber(opts, @"duration", 0, &duration, reject)) {
+        return;
+    }
+    // No waveform: TDLib shows a flat one.
+    NSMutableDictionary *content = [@{
+        @"@type": @"inputMessageVoiceNote",
+        @"voice_note": @{
+            @"@type": @"inputVoiceNote",
+            @"voice_note": TdLibLocalFile(path),
+            @"duration": @(TdLibInt(duration))
+        }
+    } mutableCopy];
+    [self sendMediaMessage:chatId content:content caption:caption
+          replyToMessageId:replyToMessageId resolve:resolve reject:reject];
+}
+
+// ==================== Editing and Forwarding ====================
+
+RCT_EXPORT_METHOD(editMessageText:(double)chatId
+                  messageId:(double)messageId
+                  text:(NSString *)text
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(text)) {
+        TdLibRejectInvalidInput(reject, @"text must be a non-empty string");
+        return;
+    }
+    NSDictionary *request = @{
+        @"@type": @"editMessageText",
+        @"chat_id": @((long long)chatId),
+        @"message_id": @((long long)messageId),
+        @"input_message_content": @{
+            @"@type": @"inputMessageText",
+            @"text": TdLibFormattedText(text)
+        }
+    };
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(editMessageCaption:(double)chatId
+                  messageId:(double)messageId
+                  caption:(NSString *)caption
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibString(caption)) {
+        TdLibRejectInvalidInput(reject, @"caption must be a string");
+        return;
+    }
+    NSMutableDictionary *request = [@{
+        @"@type": @"editMessageCaption",
+        @"chat_id": @((long long)chatId),
+        @"message_id": @((long long)messageId)
+    } mutableCopy];
+    // TDLib removes the caption when it is null, so "" leaves it out.
+    if (caption.length > 0) {
+        request[@"caption"] = TdLibFormattedText(caption);
+    }
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(forwardMessages:(double)chatId
+                  fromChatId:(double)fromChatId
+                  messageIds:(NSArray *)messageIds
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (![messageIds isKindOfClass:[NSArray class]] || messageIds.count == 0) {
+        TdLibRejectInvalidInput(reject, @"messageIds must be a non-empty array of numbers");
+        return;
+    }
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray arrayWithCapacity:messageIds.count];
+    for (id messageId in messageIds) {
+        if (![messageId isKindOfClass:[NSNumber class]] || TdLibIsBoolean(messageId)) {
+            TdLibRejectInvalidInput(reject, @"messageIds must be a non-empty array of numbers");
+            return;
+        }
+        [ids addObject:@([messageId longLongValue])];
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    BOOL sendCopy, removeCaption;
+    if (!TdLibOptionBool(opts, @"sendCopy", NO, &sendCopy, reject) ||
+        !TdLibOptionBool(opts, @"removeCaption", NO, &removeCaption, reject)) {
+        return;
+    }
+    // TDLib wants the ids in increasing order and answers in the same order.
+    NSDictionary *request = @{
+        @"@type": @"forwardMessages",
+        @"chat_id": @((long long)chatId),
+        @"from_chat_id": @((long long)fromChatId),
+        @"message_ids": ids,
+        @"send_copy": @(sendCopy),
+        @"remove_caption": @(removeCaption)
+    };
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+// ==================== Pins and Chat Actions ====================
+
+RCT_EXPORT_METHOD(pinChatMessage:(double)chatId
+                  messageId:(double)messageId
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    BOOL disableNotification, onlyForSelf;
+    if (!TdLibOptionBool(opts, @"disableNotification", NO, &disableNotification, reject) ||
+        !TdLibOptionBool(opts, @"onlyForSelf", NO, &onlyForSelf, reject)) {
+        return;
+    }
+    NSDictionary *request = @{
+        @"@type": @"pinChatMessage",
+        @"chat_id": @((long long)chatId),
+        @"message_id": @((long long)messageId),
+        @"disable_notification": @(disableNotification),
+        @"only_for_self": @(onlyForSelf)
+    };
+    [self sendTdLibRequest:request resolve:^(id result) {
+        resolve(@YES);
+    } reject:reject];
+}
+
+RCT_EXPORT_METHOD(unpinChatMessage:(double)chatId
+                  messageId:(double)messageId
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSDictionary *request = @{
+        @"@type": @"unpinChatMessage",
+        @"chat_id": @((long long)chatId),
+        @"message_id": @((long long)messageId)
+    };
+    [self sendTdLibRequest:request resolve:^(id result) {
+        resolve(@YES);
+    } reject:reject];
+}
+
+RCT_EXPORT_METHOD(sendChatAction:(double)chatId
+                  action:(NSString *)action
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSString *name = TdLibString(action);
+    NSDictionary *chatAction = name ? TdLibChatAction(name) : nil;
+    if (!chatAction) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"action must be one of: %@",
+                                         [TdLibChatActionNames() componentsJoinedByString:@", "]]);
+        return;
+    }
+    NSDictionary *request = @{
+        @"@type": @"sendChatAction",
+        @"chat_id": @((long long)chatId),
+        @"action": chatAction
+    };
+    [self sendTdLibRequest:request resolve:^(id result) {
+        resolve(@YES);
+    } reject:reject];
+}
+
+// ==================== Search ====================
+
+RCT_EXPORT_METHOD(searchChatMessages:(double)chatId
+                  query:(NSString *)query
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    // An empty query is valid, for example with a filter to list media.
+    if (!TdLibIsMissing(query) && !TdLibString(query)) {
+        TdLibRejectInvalidInput(reject, @"query must be a string");
+        return;
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    NSString *filterName;
+    double fromMessageId, offset, limit;
+    if (!TdLibOptionNumber(opts, @"fromMessageId", 0, &fromMessageId, reject) ||
+        !TdLibOptionNumber(opts, @"offset", 0, &offset, reject) ||
+        !TdLibOptionNumber(opts, @"limit", 50, &limit, reject) ||
+        !TdLibOptionString(opts, @"filter", &filterName, reject)) {
+        return;
+    }
+    NSString *filterType = nil;
+    if (filterName) {
+        filterType = TdLibSearchMessagesFilterType(filterName);
+        if (!filterType) {
+            TdLibRejectInvalidInput(reject, @"options.filter must be a SearchMessagesFilter name, such as photo or searchMessagesFilterPhoto");
+            return;
+        }
+    }
+    NSMutableDictionary *request = [@{
+        @"@type": @"searchChatMessages",
+        @"chat_id": @((long long)chatId),
+        @"query": TdLibString(query) ?: @"",
+        @"from_message_id": @((long long)fromMessageId),
+        @"offset": @(TdLibInt(offset)),
+        @"limit": @(TdLibInt(MAX(1, MIN(limit, 100))))
+    } mutableCopy];
+    if (filterType) {
+        request[@"filter"] = @{@"@type": filterType};
+    }
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+// ==================== Forum Topics ====================
+
+RCT_EXPORT_METHOD(getForumTopics:(double)chatId
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    NSString *query;
+    double limit, offsetDate, offsetMessageId, offsetForumTopicId;
+    if (!TdLibOptionString(opts, @"query", &query, reject) ||
+        !TdLibOptionNumber(opts, @"limit", 100, &limit, reject) ||
+        !TdLibOptionNumber(opts, @"offsetDate", 0, &offsetDate, reject) ||
+        !TdLibOptionNumber(opts, @"offsetMessageId", 0, &offsetMessageId, reject) ||
+        !TdLibOptionNumber(opts, @"offsetForumTopicId", 0, &offsetForumTopicId, reject)) {
+        return;
+    }
+    NSDictionary *request = @{
+        @"@type": @"getForumTopics",
+        @"chat_id": @((long long)chatId),
+        @"query": query ?: @"",
+        @"icon_custom_emoji_id": @0,
+        @"exclude_open": @NO,
+        @"exclude_closed": @NO,
+        @"offset_date": @(TdLibInt(offsetDate)),
+        @"offset_message_id": @((long long)offsetMessageId),
+        @"offset_forum_topic_id": @(TdLibInt(offsetForumTopicId)),
+        @"limit": @(TdLibInt(MAX(1, MIN(limit, 100))))
+    };
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(getForumTopicHistory:(double)chatId
+                  forumTopicId:(double)forumTopicId
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    double fromMessageId, offset, limit;
+    if (!TdLibOptionNumber(opts, @"fromMessageId", 0, &fromMessageId, reject) ||
+        !TdLibOptionNumber(opts, @"offset", 0, &offset, reject) ||
+        !TdLibOptionNumber(opts, @"limit", 50, &limit, reject)) {
+        return;
+    }
+    NSDictionary *request = @{
+        @"@type": @"getForumTopicHistory",
+        @"chat_id": @((long long)chatId),
+        @"forum_topic_id": @(TdLibInt(forumTopicId)),
+        @"from_message_id": @((long long)fromMessageId),
+        @"offset": @(TdLibInt(offset)),
+        @"limit": @(TdLibInt(MAX(1, MIN(limit, 100))))
+    };
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(createForumTopic:(double)chatId
+                  name:(NSString *)name
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonBlankString(name)) {
+        TdLibRejectInvalidInput(reject, @"name must be a non-empty string");
+        return;
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    double iconColor;
+    if (!TdLibOptionNumber(opts, @"iconColor", -1, &iconColor, reject)) return;
+    NSMutableDictionary *request = [@{
+        @"@type": @"createForumTopic",
+        @"chat_id": @((long long)chatId),
+        @"name": name,
+        @"is_name_implicit": @NO
+    } mutableCopy];
+    // Without iconColor the icon is left out and Telegram picks the color.
+    if (!TdLibIsMissing(opts[@"iconColor"])) {
+        if (![TdLibForumTopicColors() containsObject:@(iconColor)]) {
+            TdLibRejectInvalidInput(reject, @"options.iconColor must be one of 0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F");
+            return;
+        }
+        request[@"icon"] = @{
+            @"@type": @"forumTopicIcon",
+            @"color": @((int)iconColor),
+            @"custom_emoji_id": @0
+        };
+    }
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
 // ==================== User Operations ====================
 
 RCT_EXPORT_METHOD(getUserProfile:(double)userId
@@ -1801,19 +2402,40 @@ RCT_EXPORT_METHOD(getUsersCompat:(NSArray *)userIds
 // ==================== File Operations ====================
 
 RCT_EXPORT_METHOD(downloadFile:(NSInteger)fileId
+                  options:(NSDictionary *)options
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    double priority, offset, limit;
+    BOOL synchronous;
+    if (!TdLibOptionNumber(opts, @"priority", 1, &priority, reject) ||
+        !TdLibOptionBool(opts, @"synchronous", YES, &synchronous, reject) ||
+        !TdLibOptionNumber(opts, @"offset", 0, &offset, reject) ||
+        !TdLibOptionNumber(opts, @"limit", 0, &limit, reject)) {
+        return;
+    }
+    if (priority < 1 || priority > 32) {
+        TdLibRejectInvalidInput(reject, @"options.priority must be between 1 and 32");
+        return;
+    }
     NSDictionary *request = @{
         @"@type": @"downloadFile",
         @"file_id": @(fileId),
-        @"priority": @1,
-        @"offset": @0,
-        @"limit": @0,
-        @"synchronous": @YES
+        @"priority": @((int)priority),
+        @"offset": @((long long)offset),
+        @"limit": @((long long)limit),
+        @"synchronous": @(synchronous)
     };
     // A synchronous download answers only when the file is done, which can
-    // take longer than the usual request timeout. Android waits too.
-    [self sendTdLibRequestWithRawResult:request timeout:kTdLibNoTimeout resolve:resolve reject:reject];
+    // take longer than the usual request timeout. Android waits too. An
+    // asynchronous one answers at once with the File; progress comes as
+    // updateFile on tdlib-update.
+    [self sendTdLibRequestWithRawResult:request
+                                timeout:synchronous ? kTdLibNoTimeout : kTdLibRequestTimeoutSeconds
+                                resolve:resolve
+                                 reject:reject];
 }
 
 RCT_EXPORT_METHOD(downloadFileByRemoteId:(NSString *)remoteId

@@ -76,6 +76,67 @@ export interface Spec extends TurboModule {
     messageIds: ReadonlyArray<number>,
     revoke: boolean,
   ): Promise<UnsafeObject>;
+  sendPhoto(
+    chatId: number,
+    path: string,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  sendVideo(
+    chatId: number,
+    path: string,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  sendDocument(
+    chatId: number,
+    path: string,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  sendVoiceNote(
+    chatId: number,
+    path: string,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  editMessageText(
+    chatId: number,
+    messageId: number,
+    text: string,
+  ): Promise<UnsafeObject>;
+  editMessageCaption(
+    chatId: number,
+    messageId: number,
+    caption: string,
+  ): Promise<UnsafeObject>;
+  forwardMessages(
+    chatId: number,
+    fromChatId: number,
+    messageIds: ReadonlyArray<number>,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  pinChatMessage(
+    chatId: number,
+    messageId: number,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  unpinChatMessage(chatId: number, messageId: number): Promise<UnsafeObject>;
+  sendChatAction(chatId: number, action: string): Promise<UnsafeObject>;
+  searchChatMessages(
+    chatId: number,
+    query: string,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+
+  // Forum topics
+  getForumTopics(chatId: number, options: UnsafeObject): Promise<UnsafeObject>;
+  getForumTopicHistory(
+    chatId: number,
+    forumTopicId: number,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  createForumTopic(
+    chatId: number,
+    name: string,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
 
   // Comments
   addComment(
@@ -116,7 +177,7 @@ export interface Spec extends TurboModule {
   getUsersCompat(userIds: ReadonlyArray<number>): Promise<UnsafeObject>;
 
   // Files
-  downloadFile(fileId: Int32): Promise<UnsafeObject>;
+  downloadFile(fileId: Int32, options: UnsafeObject): Promise<UnsafeObject>;
   downloadFileByRemoteId(remoteId: string): Promise<UnsafeObject>;
   cancelDownloadFile(fileId: Int32, onlyIfPending: boolean): Promise<UnsafeObject>;
   cancelDownloadByRemoteId(

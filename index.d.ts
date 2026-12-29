@@ -6,6 +6,10 @@
  * MODULE_INVALIDATED. These codes are the same on iOS and Android; a few
  * others are platform-specific (iOS CLIENT_CLOSED and TDLIB_TIMEOUT, see
  * docs/api-reference.md#errors).
+ *
+ * Options: methods with an `options` argument take a plain object. It can be
+ * left out or null; anything else (a number, a string, an array) rejects
+ * INVALID_INPUT "options must be an object" and nothing is sent.
  */
 declare module "react-native-tdlib" {
   // ==================== Input Types ====================
@@ -28,6 +32,170 @@ declare module "react-native-tdlib" {
      * login code XXXXX. Defaults to false.
      */
     use_test_dc?: boolean;
+  }
+
+  /** Options shared by sendPhoto, sendVideo, sendDocument and sendVoiceNote. */
+  export interface SendMediaOptions {
+    /** Plain-text caption; entities are not parsed. */
+    caption?: string;
+    /** Message in the same chat to reply to; 0 or omitted for none. */
+    replyToMessageId?: number;
+  }
+
+  export interface SendPhotoOptions extends SendMediaOptions {
+    /** Photo width in pixels; 0 or omitted if unknown. */
+    width?: number;
+    /** Photo height in pixels; 0 or omitted if unknown. */
+    height?: number;
+    /** Cover the photo with a spoiler animation. Defaults to false. */
+    hasSpoiler?: boolean;
+  }
+
+  export interface SendVideoOptions extends SendMediaOptions {
+    /** Duration in seconds. */
+    duration?: number;
+    width?: number;
+    height?: number;
+    /** The video can be played while it downloads. Defaults to false. */
+    supportsStreaming?: boolean;
+    /** Cover the video with a spoiler animation. Defaults to false. */
+    hasSpoiler?: boolean;
+  }
+
+  export interface SendDocumentOptions extends SendMediaOptions {
+    /**
+     * Keep the file a document even when Telegram could show it as a photo,
+     * video or audio. Defaults to false.
+     */
+    disableContentTypeDetection?: boolean;
+  }
+
+  export interface SendVoiceNoteOptions extends SendMediaOptions {
+    /** Duration in seconds. No waveform is sent. */
+    duration?: number;
+  }
+
+  export interface ForwardMessagesOptions {
+    /** Send copies without a link to the original sender. Defaults to false. */
+    sendCopy?: boolean;
+    /** Drop media captions of the copies; needs sendCopy. Defaults to false. */
+    removeCaption?: boolean;
+  }
+
+  export interface PinChatMessageOptions {
+    /**
+     * Do not notify chat members. Telegram never notifies in channels and
+     * private chats. Defaults to false.
+     */
+    disableNotification?: boolean;
+    /** Pin only for the current user; private chats only. Defaults to false. */
+    onlyForSelf?: boolean;
+  }
+
+  /** Actions sendChatAction accepts; they map to chatActionTyping ... chatActionCancel. */
+  export type ChatActionName =
+    | "typing"
+    | "recordingVideo"
+    | "uploadingVideo"
+    | "recordingVoiceNote"
+    | "uploadingVoiceNote"
+    | "uploadingPhoto"
+    | "uploadingDocument"
+    | "choosingSticker"
+    | "choosingLocation"
+    | "choosingContact"
+    | "cancel";
+
+  /** Short names of every SearchMessagesFilter, for searchChatMessages. */
+  export type SearchMessagesFilterName =
+    | ChatMessagePositionFilterName
+    | "empty"
+    | "unreadMention"
+    | "unreadReaction"
+    | "unreadPollVote"
+    | "failedToSend";
+
+  /**
+   * A TDLib SearchMessagesFilter type name, such as
+   * "searchMessagesFilterDocument", or its short form ("document").
+   */
+  export type SearchMessagesFilter =
+    | SearchMessagesFilterName
+    | `searchMessagesFilter${Capitalize<SearchMessagesFilterName>}`;
+
+  export interface SearchChatMessagesOptions {
+    /** Message to start from; 0 (default) starts from the newest message. */
+    fromMessageId?: number;
+    /**
+     * 0 (default) starts exactly at fromMessageId; a negative value also
+     * returns -offset newer messages.
+     */
+    offset?: number;
+    /** 1 to 100, default 50. With a negative offset it must exceed -offset. */
+    limit?: number;
+    /**
+     * Only messages of this kind. Omit to search all messages. The unread*
+     * filters need an empty query; failedToSend reads the local database only.
+     * An unknown name rejects INVALID_INPUT.
+     */
+    filter?: SearchMessagesFilter;
+  }
+
+  export interface GetForumTopicsOptions {
+    /** Search the topic names; omit or "" for all topics. */
+    query?: string;
+    /** 1 to 100, default 100. */
+    limit?: number;
+    /** next_offset_date from the previous page; 0 or omitted for the first page. */
+    offsetDate?: number;
+    /** next_offset_message_id from the previous page. */
+    offsetMessageId?: number;
+    /** next_offset_forum_topic_id from the previous page. */
+    offsetForumTopicId?: number;
+  }
+
+  export interface GetForumTopicHistoryOptions {
+    /** Message to start from; 0 (default) starts from the newest message. */
+    fromMessageId?: number;
+    /** 0 (default) or -99..-1 to also get -offset newer messages. */
+    offset?: number;
+    /** 1 to 100, default 50. With a negative offset it must be at least -offset. */
+    limit?: number;
+  }
+
+  /** The topic icon colors Telegram accepts (RGB). */
+  export type ForumTopicIconColor =
+    | 0x6fb9f0
+    | 0xffd67e
+    | 0xcb86db
+    | 0x8eee98
+    | 0xff93b2
+    | 0xfb6f5f;
+
+  export interface CreateForumTopicOptions {
+    /**
+     * Icon color, one of the six Telegram colors; another value rejects
+     * INVALID_INPUT. Without it Telegram picks the color.
+     */
+    iconColor?: ForumTopicIconColor;
+  }
+
+  export interface DownloadFileOptions {
+    /**
+     * 1 (lowest, default) to 32. Higher priority downloads go first. A value
+     * outside 1..32 rejects INVALID_INPUT.
+     */
+    priority?: number;
+    /**
+     * true (default): resolve when the download has finished, failed or been
+     * canceled. false: resolve at once with the file's current state;
+     * progress arrives as updateFile on 'tdlib-update'.
+     */
+    synchronous?: boolean;
+    /** Byte offset to start from. Defaults to 0. */
+    offset?: number;
+    /** Bytes to download from offset; 0 (default) for the whole file. */
+    limit?: number;
   }
 
   // ==================== Result Types ====================
@@ -252,6 +420,121 @@ declare module "react-native-tdlib" {
     revoke?: boolean,
   ): Promise<boolean>;
 
+  /**
+   * Send a local photo file. `path` is a file path (on Android copy a
+   * content:// URI to a file first). Resolves with the Message JSON; it is
+   * still being sent, and the server id arrives in updateMessageSendSucceeded.
+   * Rejects INVALID_INPUT when `path` is empty.
+   */
+  export function sendPhoto(
+    chatId: number,
+    path: string,
+    options?: SendPhotoOptions,
+  ): Promise<string>;
+  /** Send a local video file. Same rules and result as sendPhoto. */
+  export function sendVideo(
+    chatId: number,
+    path: string,
+    options?: SendVideoOptions,
+  ): Promise<string>;
+  /** Send a local file as a document. Same rules and result as sendPhoto. */
+  export function sendDocument(
+    chatId: number,
+    path: string,
+    options?: SendDocumentOptions,
+  ): Promise<string>;
+  /**
+   * Send a local voice note: Opus in a mono OGG container, or MP3 or M4A.
+   * Same rules and result as sendPhoto.
+   */
+  export function sendVoiceNote(
+    chatId: number,
+    path: string,
+    options?: SendVoiceNoteOptions,
+  ): Promise<string>;
+  /**
+   * Replace the text of a text message with plain, non-empty `text`.
+   * Resolves with the edited Message JSON.
+   */
+  export function editMessageText(
+    chatId: number,
+    messageId: number,
+    text: string,
+  ): Promise<string>;
+  /**
+   * Replace the caption of a media message; "" removes it. Resolves with the
+   * edited Message JSON.
+   */
+  export function editMessageCaption(
+    chatId: number,
+    messageId: number,
+    caption: string,
+  ): Promise<string>;
+  /**
+   * Forward messages from `fromChatId` to `chatId`. `messageIds` is a
+   * non-empty array, at most 100, in increasing order. Resolves with the
+   * Messages JSON; a message that could not be forwarded is null there.
+   */
+  export function forwardMessages(
+    chatId: number,
+    fromChatId: number,
+    messageIds: number[],
+    options?: ForwardMessagesOptions,
+  ): Promise<string>;
+  /** Pin a message. Resolves true. */
+  export function pinChatMessage(
+    chatId: number,
+    messageId: number,
+    options?: PinChatMessageOptions,
+  ): Promise<boolean>;
+  /** Unpin a message. Resolves true. */
+  export function unpinChatMessage(chatId: number, messageId: number): Promise<boolean>;
+  /**
+   * Show an action such as "typing" to the chat. Telegram clears it after
+   * about 5 s, so repeat it while the action lasts; "cancel" clears it now.
+   * Resolves true. Rejects INVALID_INPUT for an unknown action.
+   */
+  export function sendChatAction(chatId: number, action: ChatActionName): Promise<boolean>;
+  /**
+   * Search one chat's messages, newest first. `query` may be "" to list the
+   * messages that match `options.filter`. Needs the message database, which
+   * startTdLib enables. Resolves with the FoundChatMessages JSON; page with
+   * its next_from_message_id (0 at the end).
+   */
+  export function searchChatMessages(
+    chatId: number,
+    query: string,
+    options?: SearchChatMessagesOptions,
+  ): Promise<string>;
+
+  // ==================== Forum Topics ====================
+
+  /**
+   * Topics of a forum supergroup. Resolves with the ForumTopics JSON; pass
+   * its next_offset_date, next_offset_message_id and
+   * next_offset_forum_topic_id to get the next page.
+   */
+  export function getForumTopics(
+    chatId: number,
+    options?: GetForumTopicsOptions,
+  ): Promise<string>;
+  /** Messages of one forum topic, newest first. Resolves with the Messages JSON. */
+  export function getForumTopicHistory(
+    chatId: number,
+    forumTopicId: number,
+    options?: GetForumTopicHistoryOptions,
+  ): Promise<string>;
+  /**
+   * Create a forum topic. `name` is 1-128 characters. Needs the
+   * can_manage_topics or can_create_topics right. Resolves with the
+   * ForumTopicInfo JSON.
+   */
+  export function createForumTopic(
+    chatId: number,
+    name: string,
+    options?: CreateForumTopicOptions,
+  ): Promise<string>;
+
   // ==================== Comments ====================
 
   export function addComment(
@@ -306,8 +589,16 @@ declare module "react-native-tdlib" {
 
   // ==================== File Operations ====================
 
-  /** Synchronous download: resolves when the whole file is local, no timeout. */
-  export function downloadFile(fileId: number): Promise<TdRawResult>;
+  /**
+   * Download a file; `raw` is the File JSON. By default the download is
+   * synchronous: it resolves when the whole file is local, with no timeout.
+   * With `synchronous: false` it resolves as soon as TDLib started the
+   * download, and progress arrives as updateFile on 'tdlib-update'.
+   */
+  export function downloadFile(
+    fileId: number,
+    options?: DownloadFileOptions,
+  ): Promise<TdRawResult>;
   /** Synchronous download by remote id, no timeout. */
   export function downloadFileByRemoteId(remoteId: string): Promise<TdRawResult>;
   export function cancelDownloadFile(
@@ -364,6 +655,21 @@ declare module "react-native-tdlib" {
     getMessageThread: typeof getMessageThread;
     getMessageThreadHistory: typeof getMessageThreadHistory;
     deleteMessages: typeof deleteMessages;
+    sendPhoto: typeof sendPhoto;
+    sendVideo: typeof sendVideo;
+    sendDocument: typeof sendDocument;
+    sendVoiceNote: typeof sendVoiceNote;
+    editMessageText: typeof editMessageText;
+    editMessageCaption: typeof editMessageCaption;
+    forwardMessages: typeof forwardMessages;
+    pinChatMessage: typeof pinChatMessage;
+    unpinChatMessage: typeof unpinChatMessage;
+    sendChatAction: typeof sendChatAction;
+    searchChatMessages: typeof searchChatMessages;
+
+    getForumTopics: typeof getForumTopics;
+    getForumTopicHistory: typeof getForumTopicHistory;
+    createForumTopic: typeof createForumTopic;
 
     addComment: typeof addComment;
     addChannelComment: typeof addChannelComment;

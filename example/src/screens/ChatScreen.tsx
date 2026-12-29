@@ -292,11 +292,7 @@ const ChatScreen: React.FC<Props> = ({chat, meId, onBack}) => {
       const now = Date.now();
       if (now - typingSentRef.current > 3000 && t.length > 0) {
         typingSentRef.current = now;
-        TdLib.td_json_client_send({
-          '@type': 'sendChatAction',
-          chat_id: chat.id,
-          action: {'@type': 'chatActionTyping'},
-        }).catch(() => {});
+        TdLib.sendChatAction(chat.id, 'typing').catch(() => {});
       }
 
       if (entitiesTimerRef.current) clearTimeout(entitiesTimerRef.current);
