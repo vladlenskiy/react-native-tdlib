@@ -151,53 +151,98 @@ static NSDictionary *TdLibOptions(id options, RCTPromiseRejectBlock reject) {
     return nil;
 }
 
-// Option readers. A missing, null or undefined option gives the default and
+// Field readers. A missing, null or undefined field gives the default and
 // unknown keys are ignored. A value of the wrong type rejects with
-// INVALID_INPUT and returns NO.
-static BOOL TdLibOptionNumber(NSDictionary *options, NSString *key, double defaultValue,
-                              double *out, RCTPromiseRejectBlock reject) {
-    id value = options[key];
+// INVALID_INPUT and returns NO. `prefix` names the field in the message,
+// such as "options." or "items[0].".
+static BOOL TdLibFieldNumber(NSDictionary *dict, NSString *prefix, NSString *key, double defaultValue,
+                             double *out, RCTPromiseRejectBlock reject) {
+    id value = dict[key];
     if (TdLibIsMissing(value)) {
         *out = defaultValue;
         return YES;
     }
     if (![value isKindOfClass:[NSNumber class]] || TdLibIsBoolean(value) || !isfinite([value doubleValue])) {
-        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"options.%@ must be a number", key]);
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"%@%@ must be a number", prefix, key]);
         return NO;
     }
     *out = [value doubleValue];
     return YES;
 }
 
-static BOOL TdLibOptionBool(NSDictionary *options, NSString *key, BOOL defaultValue,
-                            BOOL *out, RCTPromiseRejectBlock reject) {
-    id value = options[key];
+static BOOL TdLibFieldBool(NSDictionary *dict, NSString *prefix, NSString *key, BOOL defaultValue,
+                           BOOL *out, RCTPromiseRejectBlock reject) {
+    id value = dict[key];
     if (TdLibIsMissing(value)) {
         *out = defaultValue;
         return YES;
     }
     if (!TdLibIsBoolean(value)) {
-        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"options.%@ must be a boolean", key]);
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"%@%@ must be a boolean", prefix, key]);
         return NO;
     }
     *out = [value boolValue];
     return YES;
 }
 
-// Gives nil for a missing string option.
-static BOOL TdLibOptionString(NSDictionary *options, NSString *key,
-                              NSString **out, RCTPromiseRejectBlock reject) {
-    id value = options[key];
+// Gives nil for a missing string field.
+static BOOL TdLibFieldString(NSDictionary *dict, NSString *prefix, NSString *key,
+                             NSString **out, RCTPromiseRejectBlock reject) {
+    id value = dict[key];
     if (TdLibIsMissing(value)) {
         *out = nil;
         return YES;
     }
     if (![value isKindOfClass:[NSString class]]) {
-        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"options.%@ must be a string", key]);
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"%@%@ must be a string", prefix, key]);
         return NO;
     }
     *out = value;
     return YES;
+}
+
+// Readers for the options object of a typed method.
+static BOOL TdLibOptionNumber(NSDictionary *options, NSString *key, double defaultValue,
+                              double *out, RCTPromiseRejectBlock reject) {
+    return TdLibFieldNumber(options, @"options.", key, defaultValue, out, reject);
+}
+
+static BOOL TdLibOptionBool(NSDictionary *options, NSString *key, BOOL defaultValue,
+                            BOOL *out, RCTPromiseRejectBlock reject) {
+    return TdLibFieldBool(options, @"options.", key, defaultValue, out, reject);
+}
+
+static BOOL TdLibOptionString(NSDictionary *options, NSString *key,
+                              NSString **out, RCTPromiseRejectBlock reject) {
+    return TdLibFieldString(options, @"options.", key, out, reject);
+}
+
+// Strict base64 for a TDLib bytes field, with the same rule as Android's
+// TdLibJson bytes adapter: the standard or the URL-safe alphabet, padding
+// optional but correct. Returns the standard padded form TDLib JSON reads,
+// or nil if the string is not valid base64.
+static NSString *TdLibNormalizedBase64(NSString *text) {
+    static NSRegularExpression *standard;
+    static NSRegularExpression *urlSafe;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        standard = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z0-9+/]*={0,2}$" options:0 error:nil];
+        urlSafe = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z0-9_-]*={0,2}$" options:0 error:nil];
+    });
+    NSRange all = NSMakeRange(0, text.length);
+    BOOL isUrlSafe = [urlSafe numberOfMatchesInString:text options:0 range:all] == 1;
+    if (!isUrlSafe && [standard numberOfMatchesInString:text options:0 range:all] != 1) return nil;
+    BOOL padded = [text hasSuffix:@"="];
+    NSUInteger data = text.length - ([text hasSuffix:@"=="] ? 2 : padded ? 1 : 0);
+    if ((padded && text.length % 4 != 0) || data % 4 == 1) return nil;
+    NSMutableString *base64 = [[text substringToIndex:data] mutableCopy];
+    if (isUrlSafe) {
+        [base64 replaceOccurrencesOfString:@"-" withString:@"+" options:0 range:NSMakeRange(0, base64.length)];
+        [base64 replaceOccurrencesOfString:@"_" withString:@"/" options:0 range:NSMakeRange(0, base64.length)];
+    }
+    while (base64.length % 4 != 0) [base64 appendString:@"="];
+    NSData *bytes = [[NSData alloc] initWithBase64EncodedString:base64 options:0];
+    return bytes ? [bytes base64EncodedStringWithOptions:0] : nil;
 }
 
 // ==================== TDLib Object Builders ====================
@@ -268,6 +313,107 @@ static NSDictionary *TdLibChatAction(NSString *name) {
 // Colors TDLib accepts for a forum topic icon (CreateForumTopic javadoc).
 static NSArray<NSNumber *> *TdLibForumTopicColors(void) {
     return @[@0x6FB9F0, @0xFFD67E, @0xCB86DB, @0x8EEE98, @0xFF93B2, @0xFB6F5F];
+}
+
+static NSArray<NSString *> *TdLibSupergroupMembersFilterNames(void) {
+    return @[@"recent", @"contacts", @"administrators", @"search",
+             @"restricted", @"banned", @"mention", @"bots"];
+}
+
+// Maps "recent" to supergroupMembersFilterRecent and so on. nil if unknown.
+// The filters that search take `query`; mention gets no topic (topic_id null).
+static NSDictionary *TdLibSupergroupMembersFilter(NSString *name, NSString *query) {
+    if (![TdLibSupergroupMembersFilterNames() containsObject:name]) return nil;
+    NSString *type = [@"supergroupMembersFilter" stringByAppendingString:
+        [[[name substringToIndex:1] uppercaseString] stringByAppendingString:[name substringFromIndex:1]]];
+    if ([@[@"recent", @"administrators", @"bots"] containsObject:name]) {
+        return @{@"@type": type};
+    }
+    return @{@"@type": type, @"query": query ?: @""};
+}
+
+static NSArray<NSString *> *TdLibAlbumItemTypes(void) {
+    return @[@"photo", @"video", @"document", @"audio"];
+}
+
+// Builds the InputMessageContent for one sendMessageAlbum item, the same way
+// sendPhoto, sendVideo and sendDocument build theirs. Rejects with
+// INVALID_INPUT and returns nil for a malformed item.
+static NSDictionary *TdLibAlbumItemContent(id item, NSUInteger index, RCTPromiseRejectBlock reject) {
+    NSString *prefix = [NSString stringWithFormat:@"items[%lu].", (unsigned long)index];
+    if (![item isKindOfClass:[NSDictionary class]]) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"items[%lu] must be an object", (unsigned long)index]);
+        return nil;
+    }
+    NSString *type = TdLibString(item[@"type"]);
+    if (!type || ![TdLibAlbumItemTypes() containsObject:type]) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"%@type must be one of: %@", prefix,
+                                         [TdLibAlbumItemTypes() componentsJoinedByString:@", "]]);
+        return nil;
+    }
+    NSString *path = TdLibNonEmptyString(item[@"path"]);
+    if (!path) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"%@path must be a non-empty string", prefix]);
+        return nil;
+    }
+    NSString *caption;
+    double width, height, duration;
+    if (!TdLibFieldString(item, prefix, @"caption", &caption, reject) ||
+        !TdLibFieldNumber(item, prefix, @"width", 0, &width, reject) ||
+        !TdLibFieldNumber(item, prefix, @"height", 0, &height, reject) ||
+        !TdLibFieldNumber(item, prefix, @"duration", 0, &duration, reject)) {
+        return nil;
+    }
+    NSMutableDictionary *content;
+    if ([type isEqualToString:@"photo"]) {
+        content = [@{
+            @"@type": @"inputMessagePhoto",
+            @"photo": @{
+                @"@type": @"inputPhoto",
+                @"photo": TdLibLocalFile(path),
+                @"width": @(TdLibInt(width)),
+                @"height": @(TdLibInt(height))
+            },
+            @"has_spoiler": @NO
+        } mutableCopy];
+    } else if ([type isEqualToString:@"video"]) {
+        content = [@{
+            @"@type": @"inputMessageVideo",
+            @"video": @{
+                @"@type": @"inputVideo",
+                @"video": TdLibLocalFile(path),
+                @"duration": @(TdLibInt(duration)),
+                @"width": @(TdLibInt(width)),
+                @"height": @(TdLibInt(height)),
+                @"supports_streaming": @NO
+            },
+            @"has_spoiler": @NO
+        } mutableCopy];
+    } else if ([type isEqualToString:@"document"]) {
+        content = [@{
+            @"@type": @"inputMessageDocument",
+            @"document": @{
+                @"@type": @"inputDocument",
+                @"document": TdLibLocalFile(path),
+                @"disable_content_type_detection": @NO
+            }
+        } mutableCopy];
+    } else {
+        content = [@{
+            @"@type": @"inputMessageAudio",
+            @"audio": @{
+                @"@type": @"inputAudio",
+                @"audio": TdLibLocalFile(path),
+                @"duration": @(TdLibInt(duration)),
+                @"title": @"",
+                @"performer": @""
+            }
+        } mutableCopy];
+    }
+    if (caption.length > 0) {
+        content[@"caption"] = TdLibFormattedText(caption);
+    }
+    return content;
 }
 
 // TdLibModule is a TurboModule (New Architecture only from 3.0.0 on). The
@@ -635,6 +781,22 @@ RCT_EXPORT_MODULE();
                  timeout:(NSTimeInterval)timeout
                  resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject {
+    [self sendTdLibRequest:request timeout:timeout generation:kTdLibAnyGeneration resolve:resolve reject:reject];
+}
+
+/**
+ * Sends only to the client of `generation` (from -currentClientGeneration),
+ * so a call made of several requests never reaches a client created after it
+ * started. If that client is gone (destroyed, or replaced by a newer one),
+ * rejects CLIENT_CLOSED. Call it only after checking a client exists
+ * (-rejectIfNoClient), so a call that starts with no client still gets
+ * CLIENT_NOT_INITIALIZED.
+ */
+- (void)sendTdLibRequest:(NSDictionary *)request
+                 timeout:(NSTimeInterval)timeout
+              generation:(NSUInteger)generation
+                 resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject {
     NSString *reqId = [self nextRequestId];
 
     NSMutableDictionary *requestWithExtra = [request mutableCopy];
@@ -657,6 +819,14 @@ RCT_EXPORT_MODULE();
     // lock before destroying it, so the pointer stays valid for this send.
     [_clientLock lock];
     void *c = _client;
+    // A pinned call had a client when it started, so a missing or replaced
+    // client means it closed meanwhile. Check this before the NULL check:
+    // -destroyClient clears _client without bumping _clientGeneration.
+    if (generation != kTdLibAnyGeneration && (c == NULL || _clientGeneration != generation)) {
+        [_clientLock unlock];
+        reject(@"CLIENT_CLOSED", @"TDLib client was closed", nil);
+        return;
+    }
     if (c == NULL) {
         [_clientLock unlock];
         reject(@"CLIENT_NOT_INITIALIZED", @"TDLib client is not initialized", nil);
@@ -1148,23 +1318,50 @@ RCT_EXPORT_METHOD(startTdLib:(NSDictionary *)parameters
         }
         id useTestDc = parameters[@"use_test_dc"];
 
-        NSString *dbPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0]
-                            stringByAppendingPathComponent:@"tdlib"];
+        // Optional storage parameters. Absent ones keep the defaults this
+        // module always used; an empty directory also means the default.
+        NSString *databaseDirectory, *filesDirectory, *encryptionKey;
+        BOOL useFileDatabase, useChatInfoDatabase, useMessageDatabase, useSecretChats;
+        if (!TdLibFieldString(parameters, @"", @"database_directory", &databaseDirectory, reject) ||
+            !TdLibFieldString(parameters, @"", @"files_directory", &filesDirectory, reject) ||
+            !TdLibFieldString(parameters, @"", @"database_encryption_key", &encryptionKey, reject) ||
+            !TdLibFieldBool(parameters, @"", @"use_file_database", YES, &useFileDatabase, reject) ||
+            !TdLibFieldBool(parameters, @"", @"use_chat_info_database", NO, &useChatInfoDatabase, reject) ||
+            !TdLibFieldBool(parameters, @"", @"use_message_database", YES, &useMessageDatabase, reject) ||
+            !TdLibFieldBool(parameters, @"", @"use_secret_chats", YES, &useSecretChats, reject)) {
+            return;
+        }
+        // TDLib JSON reads bytes as base64; send it in the standard form.
+        NSString *encryptionKeyBase64 = encryptionKey ? TdLibNormalizedBase64(encryptionKey) : @"";
+        if (!encryptionKeyBase64) {
+            TdLibRejectInvalidInput(reject, @"database_encryption_key must be a base64 string");
+            return;
+        }
 
-        NSDictionary *params = @{
+        NSString *dbPath = databaseDirectory.length > 0 ? databaseDirectory :
+            [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0]
+             stringByAppendingPathComponent:@"tdlib"];
+
+        NSMutableDictionary *params = [@{
             @"@type": @"setTdlibParameters",
             @"database_directory": dbPath,
-            @"use_message_database": @YES,
-            @"use_secret_chats": @YES,
+            @"files_directory": filesDirectory ?: @"",
+            @"use_message_database": @(useMessageDatabase),
+            @"use_secret_chats": @(useSecretChats),
             @"api_id": apiId,
             @"api_hash": apiHash,
             @"system_language_code": TdLibNonEmptyString(parameters[@"system_language_code"]) ?: @"en",
             @"device_model": TdLibNonEmptyString(parameters[@"device_model"]) ?: @"React Native",
             @"system_version": TdLibNonEmptyString(parameters[@"system_version"]) ?: @"1.0",
             @"application_version": TdLibNonEmptyString(parameters[@"application_version"]) ?: @"1.0",
-            @"use_file_database": @YES,
+            @"use_file_database": @(useFileDatabase),
+            @"use_chat_info_database": @(useChatInfoDatabase),
             @"use_test_dc": @([useTestDc isKindOfClass:[NSNumber class]] && [useTestDc boolValue])
-        };
+        } mutableCopy];
+        // An empty key is TDLib's default, so it is left out as before.
+        if (encryptionKeyBase64.length > 0) {
+            params[@"database_encryption_key"] = encryptionKeyBase64;
+        }
 
         [self beginStart:params resolvers:@[resolve] rejectors:@[reject]];
     } @catch (NSException *exception) {
@@ -2031,6 +2228,42 @@ RCT_EXPORT_METHOD(sendVoiceNote:(double)chatId
           replyToMessageId:replyToMessageId resolve:resolve reject:reject];
 }
 
+// Resolves with TDLib's Messages JSON (the pending messages). TDLib itself
+// rejects albums that mix documents or audio with other types.
+RCT_EXPORT_METHOD(sendMessageAlbum:(double)chatId
+                  items:(NSArray *)items
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (![items isKindOfClass:[NSArray class]] || items.count < 2 || items.count > 10) {
+        TdLibRejectInvalidInput(reject, @"items must be an array of 2 to 10 objects");
+        return;
+    }
+    NSMutableArray<NSDictionary *> *contents = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSDictionary *content = TdLibAlbumItemContent(items[i], i, reject);
+        if (!content) return;
+        [contents addObject:content];
+    }
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    double replyToMessageId;
+    if (!TdLibOptionNumber(opts, @"replyToMessageId", 0, &replyToMessageId, reject)) return;
+    NSMutableDictionary *request = [@{
+        @"@type": @"sendMessageAlbum",
+        @"chat_id": @((long long)chatId),
+        @"input_message_contents": contents
+    } mutableCopy];
+    if (replyToMessageId > 0) {
+        request[@"reply_to"] = @{
+            @"@type": @"inputMessageReplyToMessage",
+            @"message_id": @((long long)replyToMessageId)
+        };
+    }
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
 // ==================== Editing and Forwarding ====================
 
 RCT_EXPORT_METHOD(editMessageText:(double)chatId
@@ -2315,6 +2548,134 @@ RCT_EXPORT_METHOD(createForumTopic:(double)chatId
         };
     }
     [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+// ==================== Members ====================
+
+RCT_EXPORT_METHOD(getChatAdministrators:(double)chatId
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    [self sendTdLibRequest:@{@"@type": @"getChatAdministrators", @"chat_id": @((long long)chatId)}
+                   resolve:resolve reject:reject];
+}
+
+// Takes the supergroup id, as getSupergroup does, not the chat id.
+RCT_EXPORT_METHOD(getSupergroupMembers:(double)supergroupId
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    NSString *filterName, *query;
+    double offset, limit;
+    if (!TdLibOptionString(opts, @"filter", &filterName, reject) ||
+        !TdLibOptionString(opts, @"query", &query, reject) ||
+        !TdLibOptionNumber(opts, @"offset", 0, &offset, reject) ||
+        !TdLibOptionNumber(opts, @"limit", 200, &limit, reject)) {
+        return;
+    }
+    NSDictionary *filter = TdLibSupergroupMembersFilter(filterName ?: @"recent", query);
+    if (!filter) {
+        TdLibRejectInvalidInput(reject, [NSString stringWithFormat:@"options.filter must be one of: %@",
+                                         [TdLibSupergroupMembersFilterNames() componentsJoinedByString:@", "]]);
+        return;
+    }
+    NSDictionary *request = @{
+        @"@type": @"getSupergroupMembers",
+        @"supergroup_id": @((long long)supergroupId),
+        @"filter": filter,
+        @"offset": @(TdLibInt(offset)),
+        @"limit": @(TdLibInt(MAX(1, MIN(limit, 200))))
+    };
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+// ==================== Message Links ====================
+
+RCT_EXPORT_METHOD(getMessageLink:(double)chatId
+                  messageId:(double)messageId
+                  options:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    NSDictionary *opts = TdLibOptions(options, reject);
+    if (!opts) return;
+    double mediaTimestamp;
+    BOOL forAlbum, inMessageThread;
+    if (!TdLibOptionNumber(opts, @"mediaTimestamp", 0, &mediaTimestamp, reject) ||
+        !TdLibOptionBool(opts, @"forAlbum", NO, &forAlbum, reject) ||
+        !TdLibOptionBool(opts, @"inMessageThread", NO, &inMessageThread, reject)) {
+        return;
+    }
+    NSDictionary *request = @{
+        @"@type": @"getMessageLink",
+        @"chat_id": @((long long)chatId),
+        @"message_id": @((long long)messageId),
+        @"media_timestamp": @(TdLibInt(mediaTimestamp)),
+        @"checklist_task_id": @0,
+        @"poll_option_id": @"",
+        @"for_album": @(forAlbum),
+        @"in_message_thread": @(inMessageThread)
+    };
+    [self sendTdLibRequest:request resolve:resolve reject:reject];
+}
+
+RCT_EXPORT_METHOD(getMessageLinkInfo:(NSString *)url
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!TdLibNonEmptyString(url)) {
+        TdLibRejectInvalidInput(reject, @"url must be a non-empty string");
+        return;
+    }
+    [self sendTdLibRequest:@{@"@type": @"getMessageLinkInfo", @"url": url} resolve:resolve reject:reject];
+}
+
+// ==================== Notifications ====================
+
+// Changes only the mute time: reads the chat's current notification
+// settings and keeps every other field as it is.
+// 0 unmutes; TDLib treats more than 366 days as forever.
+RCT_EXPORT_METHOD(muteChat:(double)chatId
+                  muteForSeconds:(double)muteForSeconds
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    if (!isfinite(muteForSeconds) || muteForSeconds < 0) {
+        TdLibRejectInvalidInput(reject, @"muteForSeconds must be a finite number >= 0");
+        return;
+    }
+    // Both requests go to the client this call started on.
+    NSUInteger generation = [self currentClientGeneration];
+    NSNumber *chatIdNumber = @((long long)chatId);
+    NSNumber *muteFor = @(TdLibInt(muteForSeconds));
+    [self sendTdLibRequest:@{@"@type": @"getChat", @"chat_id": chatIdNumber}
+                   timeout:kTdLibRequestTimeoutSeconds
+                generation:generation
+                   resolve:^(id result) {
+        NSDictionary *chat = TdLibParseJSON(TdLibString(result));
+        id current = chat[@"notification_settings"];
+        if (![current isKindOfClass:[NSDictionary class]]) {
+            reject(@"MUTE_CHAT_EXCEPTION", @"Chat has no notification settings", nil);
+            return;
+        }
+        NSMutableDictionary *settings = [current mutableCopy];
+        settings[@"use_default_mute_for"] = @NO;
+        settings[@"mute_for"] = muteFor;
+        NSDictionary *request = @{
+            @"@type": @"setChatNotificationSettings",
+            @"chat_id": chatIdNumber,
+            @"notification_settings": settings
+        };
+        [self sendTdLibRequest:request
+                       timeout:kTdLibRequestTimeoutSeconds
+                    generation:generation
+                       resolve:^(id setResult) {
+            resolve(@YES);
+        } reject:reject];
+    } reject:reject];
 }
 
 // ==================== User Operations ====================
