@@ -82,6 +82,11 @@ public class TdLibModule extends NativeTdLibSpec {
     private volatile Client client;          // written under clientLock
     private CountDownLatch clientClosed;     // guarded by clientLock; released when `client` closes
     private ClientState clientState;         // guarded by clientLock; set together with `client`
+    // A closed td_json_client_create client whose queue still holds updates and
+    // replies (up to authorizationStateClosed). td_json_client_receive drains it
+    // before it reports that there is no client, as iOS returns the Closed
+    // update before it tears the client down. Guarded by clientLock.
+    private ClientState drainingState;
     private volatile boolean invalidated;    // written under clientLock
 
     private final ReactApplicationContext reactContext;
@@ -127,6 +132,7 @@ public class TdLibModule extends NativeTdLibSpec {
     // `invalidated`. With `emitsUpdates` the updates go to tdlib-update (the
     // startTdLib client); otherwise they queue up for td_json_client_receive.
     private void createClientLocked(boolean emitsUpdates) {
+        drainingState = null;
         final CountDownLatch closed = new CountDownLatch(1);
         final ClientState state = new ClientState();
         state.emitsUpdates = emitsUpdates;
@@ -148,6 +154,9 @@ public class TdLibModule extends NativeTdLibSpec {
                         client = null;
                         clientClosed = null;
                         clientState = null;
+                        if (!state.emitsUpdates) {
+                            drainingState = state;
+                        }
                     }
                 }
                 closed.countDown();
@@ -504,12 +513,27 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void td_json_client_receive(Promise promise) {
         final ClientState state;
+        String drained = null;
         synchronized (clientLock) {
             if (client == null) {
-                rejectNoClient(promise);
-                return;
+                if (drainingState != null) {
+                    drained = drainingState.received.poll();
+                    if (drained == null) {
+                        drainingState = null;
+                    }
+                }
+                state = null;
+            } else {
+                state = clientState;
             }
-            state = clientState;
+        }
+        if (state == null) {
+            if (drained != null) {
+                promise.resolve(drained);
+            } else {
+                rejectNoClient(promise);
+            }
+            return;
         }
         if (state.emitsUpdates) {
             promise.reject("RECEIVE_LOOP_ACTIVE",
