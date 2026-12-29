@@ -4,7 +4,7 @@
 
 TDLib delivers **end-to-end encrypted** pushes over FCM (Android) and APNs (iOS). Google and Apple never see message content — your app decrypts the payload locally.
 
-> `registerDevice` and `processPushNotification` are not yet wrapped as first-class methods. Use `td_json_client_send`, which accepts any TDLib function on both platforms. It is fire-and-forget: the `pushReceiverId` that `registerDevice` returns is not delivered back to JS, and a TDLib error for the request is not reported.
+> `registerDevice` and `processPushNotification` are not yet wrapped as first-class methods. Call them with `invoke`, which accepts any TDLib function on both platforms, resolves with TDLib's result and rejects with TDLib's code and message.
 
 ## 1. Register the device token
 
@@ -18,8 +18,7 @@ import messaging from '@react-native-firebase/messaging';
 async function registerPushes() {
   await messaging().requestPermission();
   // The token types have different fields. A misspelled field is ignored,
-  // so TDLib would get an empty token, and td_json_client_send does not
-  // report errors.
+  // so TDLib would get an empty token.
   const device_token = Platform.OS === 'ios'
     ? {
         '@type': 'deviceTokenApplePush',
@@ -34,11 +33,17 @@ async function registerPushes() {
   // VoIP pushes use deviceTokenApplePushVoIP:
   // {device_token, is_app_sandbox, encrypt}.
 
-  TdLib.td_json_client_send({
-    '@type': 'registerDevice',
-    device_token,
-    other_user_ids: [], // user IDs of other accounts on the device, if any
-  });
+  const receiver = JSON.parse(
+    await TdLib.invoke({
+      '@type': 'registerDevice',
+      device_token,
+      other_user_ids: [], // user IDs of other accounts on the device, if any
+    }),
+  );
+  // pushReceiverId tells which account a push is for: compare it with
+  // getPushReceiverId(payload). It is an int64, so a string on iOS and a
+  // number on Android.
+  return receiver.id;
 }
 ```
 
@@ -64,10 +69,16 @@ messaging().setBackgroundMessageHandler(async remoteMessage => {
   await TdLib.startTdLib({api_id, api_hash});
 
   // Hand the encrypted payload to TDLib
-  TdLib.td_json_client_send({
-    '@type': 'processPushNotification',
-    payload: JSON.stringify(remoteMessage.data),
-  });
+  try {
+    await TdLib.invoke({
+      '@type': 'processPushNotification',
+      payload: JSON.stringify(remoteMessage.data),
+    });
+  } catch (e) {
+    // 406: TDLib does not support this push and needs a server connection
+    // to fetch the new data. Any other code is a real failure.
+    if (e.code !== '406') throw e;
+  }
 
   // TDLib will emit updateNotification / updateNotificationGroup once decrypted;
   // display those via notifee.displayNotification(...).

@@ -428,8 +428,13 @@ public class TdLibModule extends NativeTdLibSpec {
                 return;
             }
 
-            Map<String, Object> requestMap = request.toHashMap();
-            TdApi.Function function = convertMapToFunction(requestMap);
+            TdApi.Function function;
+            try {
+                function = TdLibJson.toFunction(request.toHashMap());
+            } catch (TdLibJson.InvalidRequestException e) {
+                rejectInvalidInput(promise, e.getMessage());
+                return;
+            }
 
             TdApi.Object response = Client.execute(function);
             if (response != null) {
@@ -464,7 +469,13 @@ public class TdLibModule extends NativeTdLibSpec {
             }
 
             Map<String, Object> requestMap = request.toHashMap();
-            TdApi.Function function = convertMapToFunction(requestMap);
+            TdApi.Function function;
+            try {
+                function = TdLibJson.toFunction(requestMap);
+            } catch (TdLibJson.InvalidRequestException e) {
+                rejectInvalidInput(promise, e.getMessage());
+                return;
+            }
 
             // Fire-and-forget, as in the TDLib C API. On a td_json_client_create
             // client the result goes to td_json_client_receive with the
@@ -484,6 +495,33 @@ public class TdLibModule extends NativeTdLibSpec {
             promise.resolve("Request sent successfully");
         } catch (Exception e) {
             promise.reject("SEND_EXCEPTION", e.getMessage());
+        }
+    }
+
+    // Sends any TDLib function and resolves with its result as TDLib JSON, or
+    // rejects with the TDLib error. The caller's "@extra" is not passed on.
+    @Override
+    @ReactMethod
+    public void invoke(ReadableMap request, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (request == null) {
+                rejectInvalidInput(promise, "request must be an object with a string \"@type\"");
+                return;
+            }
+
+            TdApi.Function function;
+            try {
+                function = TdLibJson.toFunction(request.toHashMap());
+            } catch (TdLibJson.InvalidRequestException e) {
+                rejectInvalidInput(promise, e.getMessage());
+                return;
+            }
+
+            sendRequest(c, function, promise, resolveJson(promise));
+        } catch (Exception e) {
+            promise.reject("INVOKE_EXCEPTION", e.getMessage());
         }
     }
 
@@ -1524,40 +1562,67 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         }
     }
 
-@Override
-@ReactMethod
-public void getChatMessagePosition(double chatId, double messageId, double threadId, Promise promise) {
-    try {
-        Client c = requireClient(promise);
-        if (c == null) return;
+    // TDLib 1.8.71 rejects these filters in getChatMessagePosition.
+    private static final Set<String> UNSUPPORTED_POSITION_FILTERS = new HashSet<>(java.util.Arrays.asList(
+        "searchMessagesFilterEmpty",
+        "searchMessagesFilterUnreadMention",
+        "searchMessagesFilterUnreadReaction",
+        "searchMessagesFilterUnreadPollVote",
+        "searchMessagesFilterFailedToSend"
+    ));
 
-        TdApi.MessageTopic topic =
-            threadId != 0
-                ? new TdApi.MessageTopicForum((int) threadId) // MUST be int
-                : null;
-
-        TdApi.GetChatMessagePosition request =
-            new TdApi.GetChatMessagePosition(
-                (long) chatId,
-                topic,
-                new TdApi.SearchMessagesFilterEmpty(),
-                (long) messageId
-            );
-
-        sendRequest(c, request, promise, object -> {
-            WritableMap result = rawResult(object);
-            if (object instanceof TdApi.Count) {
-                result.putInt("count", ((TdApi.Count) object).count);
+    @Override
+    @ReactMethod
+    public void getChatMessagePosition(double chatId, double messageId, double threadId, String filter, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(filter)) {
+                rejectInvalidInput(promise,
+                    "filter must be a SearchMessagesFilter type, e.g. \"searchMessagesFilterPhotoAndVideo\"");
+                return;
             }
-            promise.resolve(result);
-        });
+            if (UNSUPPORTED_POSITION_FILTERS.contains(filter)) {
+                rejectInvalidInput(promise, filter + " is not supported by getChatMessagePosition; "
+                    + "use another filter, e.g. \"searchMessagesFilterPhotoAndVideo\"");
+                return;
+            }
 
-    } catch (Exception e) {
-        promise.reject("GET_MESSAGE_POSITION_ERROR", e);
+            TdApi.SearchMessagesFilter searchFilter;
+            try {
+                com.google.gson.JsonObject filterJson = new com.google.gson.JsonObject();
+                filterJson.addProperty("@type", filter);
+                searchFilter = TdLibJson.fromJson(filterJson.toString(), TdApi.SearchMessagesFilter.class);
+            } catch (TdLibJson.InvalidRequestException e) {
+                rejectInvalidInput(promise, "Unknown filter " + filter
+                    + "; use a SearchMessagesFilter type, e.g. \"searchMessagesFilterPhotoAndVideo\"");
+                return;
+            }
+
+            TdApi.MessageTopic topic =
+                threadId != 0
+                    ? new TdApi.MessageTopicForum((int) threadId) // MUST be int
+                    : null;
+
+            TdApi.GetChatMessagePosition request =
+                new TdApi.GetChatMessagePosition(
+                    (long) chatId,
+                    topic,
+                    searchFilter,
+                    (long) messageId
+                );
+
+            sendRequest(c, request, promise, object -> {
+                WritableMap result = rawResult(object);
+                if (object instanceof TdApi.Count) {
+                    result.putInt("count", ((TdApi.Count) object).count);
+                }
+                promise.resolve(result);
+            });
+        } catch (Exception e) {
+            promise.reject("GET_MESSAGE_POSITION_ERROR", e.getMessage());
+        }
     }
-}
-
-
 
     @Override
     @ReactMethod
@@ -2043,25 +2108,5 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
             return map.getDouble(key) != 0;
         }
         return false;
-    }
-
-    private TdApi.Function convertMapToFunction(Map<String, Object> requestMap) throws Exception {
-        // Re-serialise the JS-side map through the canonical Gson, then deserialise
-        // into the typed TdApi.Function. Abstract field types are dispatched by the
-        // "@type" discriminator via TdApiAbstractTypeFactory in TdLibJson, so every
-        // TDLib function and every nested polymorphic field is handled without a
-        // hand-rolled switch — same fidelity iOS gets from td_json_client_send.
-        String json = gson.toJson(requestMap);
-        TdApi.Function fn;
-        try {
-            fn = gson.fromJson(json, TdApi.Function.class);
-        } catch (com.google.gson.JsonSyntaxException e) {
-            throw new IllegalArgumentException("Could not parse TDLib request: " + e.getMessage(), e);
-        }
-        if (fn == null) {
-            String type = (String) requestMap.get("@type");
-            throw new UnsupportedOperationException("Unsupported TDLib function: " + type);
-        }
-        return fn;
     }
 }

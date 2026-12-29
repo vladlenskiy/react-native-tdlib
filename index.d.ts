@@ -40,6 +40,33 @@ declare module "react-native-tdlib" {
     raw: string;
   }
 
+  /** Short names of the filters getChatMessagePosition accepts. */
+  export type ChatMessagePositionFilterName =
+    | "animation"
+    | "audio"
+    | "document"
+    | "photo"
+    | "poll"
+    | "video"
+    | "voiceNote"
+    | "photoAndVideo"
+    | "url"
+    | "chatPhoto"
+    | "videoNote"
+    | "voiceAndVideoNote"
+    | "mention"
+    | "pinned";
+
+  /**
+   * A TDLib SearchMessagesFilter type name, such as
+   * "searchMessagesFilterPhotoAndVideo", or its short form ("photoAndVideo").
+   * TDLib does not accept searchMessagesFilterEmpty, UnreadMention,
+   * UnreadReaction, UnreadPollVote or FailedToSend here.
+   */
+  export type ChatMessagePositionFilter =
+    | ChatMessagePositionFilterName
+    | `searchMessagesFilter${Capitalize<ChatMessagePositionFilterName>}`;
+
   export interface TdChatMessagePositionResult extends TdRawResult {
     count?: number;
   }
@@ -78,8 +105,9 @@ declare module "react-native-tdlib" {
   /**
    * Fire-and-forget: resolves "Request sent successfully" once queued.
    * With startTdLib running, TDLib's response is not delivered; only the
-   * updates the request causes arrive on 'tdlib-update'. In low-level mode
-   * read responses with td_json_client_receive.
+   * updates the request causes arrive on 'tdlib-update'. Use invoke to get
+   * the response. In low-level mode read responses with
+   * td_json_client_receive.
    */
   export function td_json_client_send(request: Record<string, unknown>): Promise<string>;
   /**
@@ -95,6 +123,18 @@ declare module "react-native-tdlib" {
   export function td_json_client_receive(): Promise<string>;
   /** Rejects with the TDLib code and message on a TDLib error. */
   export function getTextEntities(text: string): Promise<string>;
+  /**
+   * Call any TDLib function and wait for its result. `request` is the
+   * function in TDLib JSON form, e.g. `{'@type': 'getChatFolder',
+   * chat_folder_id: 1}`. Resolves with the result as a JSON string.
+   * Rejects with the TDLib code and message on a TDLib error, INVALID_INPUT
+   * when `request` is not an object or has no string "@type" (on Android
+   * also for an unknown function or a field that does not fit the schema),
+   * and CLIENT_NOT_INITIALIZED without a client. The library sets "@extra" itself; a caller's "@extra" is
+   * ignored and the result has none. On iOS the 60 s request timeout
+   * applies, except to a downloadFile with `synchronous: true`.
+   */
+  export function invoke(request: Record<string, unknown>): Promise<string>;
 
   // ==================== Options ====================
 
@@ -184,14 +224,16 @@ declare module "react-native-tdlib" {
     forceRead: boolean,
   ): Promise<string>;
   /**
-   * Currently always rejects with TDLib error 400: it sends
-   * searchMessagesFilterEmpty, which TDLib does not accept here. A later
-   * release adds a filter argument.
+   * Approximate 1-based position of a message among the chat messages that
+   * match `filter`; `count` holds it. `threadId` is a forum topic id, 0 for
+   * the whole chat. Rejects INVALID_INPUT when `filter` is missing or one
+   * TDLib does not support here.
    */
   export function getChatMessagePosition(
     chatId: number,
     messageId: number,
     threadId: number,
+    filter: ChatMessagePositionFilter,
   ): Promise<TdChatMessagePositionResult>;
   export function getMessageThread(
     chatId: number,
@@ -292,6 +334,7 @@ declare module "react-native-tdlib" {
     td_json_client_send: typeof td_json_client_send;
     td_json_client_receive: typeof td_json_client_receive;
     getTextEntities: typeof getTextEntities;
+    invoke: typeof invoke;
 
     startTdLib: typeof startTdLib;
     login: typeof login;

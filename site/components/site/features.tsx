@@ -67,9 +67,14 @@ emitter.addListener('tdlib-update', e => {
   setTyping(chat_id, action['@type'] !== 'chatActionCancel');
 });`;
 
-const ESCAPE_CODE = `// Anything not yet wrapped — call it directly.
-// The response (or update) arrives on the same stream.
-TdLib.td_json_client_send({
+const ESCAPE_CODE = `// Anything not yet wrapped — call it directly
+// and get TDLib's result back as JSON.
+const folder = JSON.parse(
+  await TdLib.invoke({ '@type': 'getChatFolder', chat_folder_id: 1 }),
+);
+
+// TDLib errors reject with their code and message.
+await TdLib.invoke({
   '@type': 'setChatTitle',
   chat_id: chatId,
   title: 'New title',
@@ -133,7 +138,7 @@ export function Features() {
             title="Load, send, react — one-liners on both platforms."
             body={
               <>
-                All 54 methods — chats, messages, reactions, replies, files,
+                All 55 methods — chats, messages, reactions, replies, files,
                 options, users — are wrapped, typed, and tested on iOS and
                 Android. Same signatures, same error codes, same JSON shapes.
               </>
@@ -192,13 +197,14 @@ export function Features() {
             title="The whole TDLib surface is one call away."
             body={
               <>
-                54 methods are wrapped with typed signatures. Everything else —{" "}
+                55 methods are wrapped with typed signatures. Everything else —{" "}
                 <span className="font-mono text-foreground">setChatTitle</span>,{" "}
                 <span className="font-mono text-foreground">searchMessages</span>,{" "}
                 <span className="font-mono text-foreground">setProfilePhoto</span>,
                 whatever TDLib adds next — is reachable via{" "}
-                <span className="font-mono text-foreground">td_json_client_send</span>.
-                Fire-and-forget: updates arrive on the event stream, the reply itself is not returned.
+                <span className="font-mono text-foreground">invoke</span>, which
+                returns TDLib&rsquo;s result and rejects TDLib errors like every
+                other method.
               </>
             }
             code={ESCAPE_CODE}

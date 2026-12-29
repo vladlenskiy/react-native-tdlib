@@ -22,7 +22,7 @@ Some codes come from one platform only, or from one method:
 | `code` | Platform | When |
 |---|---|---|
 | `CLIENT_CLOSED` | iOS | The client closed (after `logout`, `destroy` or a failed `startTdLib`) while the request was still waiting for TDLib. Any pending request can get it. On Android TDLib answers such requests itself, so they reject with a numeric TDLib code. |
-| `TDLIB_TIMEOUT` | iOS | TDLib did not answer within 60 s. Any wrapped method except `downloadFile` and `downloadFileByRemoteId` can get it. Android has no general timeout. |
+| `TDLIB_TIMEOUT` | iOS | TDLib did not answer within 60 s. Any wrapped method except `downloadFile` and `downloadFileByRemoteId` can get it, and so can `invoke` except for a `downloadFile` request with `synchronous: true`. Android has no general timeout. |
 | `GET_CHATS_TIMEOUT`, `SEARCHCHATS_TIMEOUT` | Android | `getChats` / `searchChats` did not get the details of every chat within 10 s. |
 | `RECEIVE_LOOP_ACTIVE`, `RECEIVE_ERROR` | both | `td_json_client_receive`, see [Low-level JSON client](#low-level-json-client). |
 | `*_EXCEPTION`, `*_ERROR` and similar | both | An unexpected native exception or a JSON conversion failure. The names differ between platforms; treat them as internal errors. |
@@ -93,7 +93,7 @@ interface UserDetails {
 | `getChatHistory` | `(chatId, fromMessageId, limit, offset)` | `Promise<Array<{raw_json: string}>>` |
 | `getMessagesCompat` | `(chatId, messageIds)` | `Promise<string>` — bulk fetch. |
 | `viewMessages` | `(chatId, messageIds, forceRead)` | `Promise<string>` — marks messages as read using `messageSourceChatHistory`. |
-| `getChatMessagePosition` | `(chatId, messageId, threadId)` | `Promise<{raw: string, count?: number}>` — **currently always rejects** with TDLib error `400`: it sends `searchMessagesFilterEmpty`, which TDLib does not accept for this function. A later release adds a filter argument. |
+| `getChatMessagePosition` | `(chatId, messageId, threadId, filter)` | `Promise<{raw: string, count?: number}>` — approximate 1-based position of the message among chat messages that match `filter`. `filter` is a `SearchMessagesFilter` type name such as `"searchMessagesFilterPhotoAndVideo"`, or the same without the prefix (`"photoAndVideo"`). It is required: TDLib does not accept `searchMessagesFilterEmpty`, `searchMessagesFilterUnreadMention`, `searchMessagesFilterUnreadReaction`, `searchMessagesFilterUnreadPollVote` or `searchMessagesFilterFailedToSend` here, and these (or no filter) reject `INVALID_INPUT`. An unknown filter name rejects `INVALID_INPUT` on Android and TDLib error `400` on iOS. `threadId` is a forum topic id, `0` for the whole chat. |
 | `getMessageThread` | `(chatId, messageId)` | `Promise<TdRawResult>` |
 | `getMessageThreadHistory` | `(chatId, threadId, fromMessageId, offset, limit)` | `Promise<TdRawResult>` |
 | `deleteMessages` | `(chatId, messageIds, revoke?)` | `Promise<boolean>` — deletes one or more messages; `revoke` defaults to `true` (delete for everyone when TDLib allows it). |
@@ -171,15 +171,37 @@ interface SetOptionValue {
 | `removeListeners` | `(count: number)` | same. |
 | `echoToJs` | `(payload)` | Round-trips a value through native and back. Useful for bridge sanity checks. |
 
+## Calling any TDLib function
+
+`invoke` sends any TDLib function and resolves with its result. Use it for functions that have no dedicated method, such as `getChatFolder`, `registerDevice` or `searchMessages`.
+
+| Method | Signature | Returns |
+|---|---|---|
+| `invoke` | `(request: object)` | `Promise<string>` — the TDLib result as a JSON string. Rejects with the TDLib code and message on a TDLib error, `INVALID_INPUT` when `request` is not an object or has no string `@type`, and `CLIENT_NOT_INITIALIZED` without a client. |
+
+```js
+const folder = JSON.parse(
+  await TdLib.invoke({'@type': 'getChatFolder', chat_folder_id: 1}),
+);
+console.log(folder.name.text.text);
+```
+
+`request` is the function in [TDLib JSON form](https://core.telegram.org/tdlib/docs/td__api_8h.html): `@type` names the function, the other keys are its fields in snake_case, nested objects carry their own `@type`. `invoke` works with a client from `startTdLib` or `td_json_client_create`. On iOS, as with every high-level method, the first call on a `td_json_client_create` client starts the module's receive loop: updates then arrive on `tdlib-update` and `td_json_client_receive` rejects `RECEIVE_LOOP_ACTIVE`.
+
+- **`@extra` belongs to the library.** It uses `@extra` to match the answer to the promise, so a caller's `@extra` is ignored and the result has none.
+- **Timeout.** On iOS the 60 s request timeout applies (`TDLIB_TIMEOUT`), except to `downloadFile` with `synchronous: true`, which waits for the whole file. Android has no timeout.
+- **Bad requests.** Android converts the request to a typed TDLib function before sending it, so an unknown `@type` (`Unknown TDLib function: …`) or a value that does not fit the schema (a nested `@type` that is missing or wrong, a non-numeric string where a number belongs) rejects `INVALID_INPUT`. iOS passes the JSON to TDLib, which rejects such a request with code `400`.
+- **`int64` and `bytes`.** Both platforms take `int64` fields as numbers or strings; pass values above 2^53 as strings, since JS numbers lose precision there. Pass `bytes` fields as base64 strings. In the result Android writes both differently from iOS, see [Platform Parity](./platform-parity.md#known-divergences).
+
 ## Low-level JSON client
 
-Escape hatch for TDLib functions not yet wrapped with a dedicated method (`registerDevice`, `sendChatAction`, custom queries):
+For low-level mode (your own receive loop) and fire-and-forget requests. To get a function's result, use [`invoke`](#calling-any-tdlib-function).
 
 | Method | Signature | Notes |
 |---|---|---|
 | `td_json_client_create` | `()` | Creates a client without sending parameters (low-level mode). `startTdLib` creates its own client; don't mix the two. |
 | `td_json_client_execute` | `(request)` | Synchronous. Works before login, but needs a client (`startTdLib` or `td_json_client_create`), else rejects `CLIENT_NOT_INITIALIZED`. Rejects with the TDLib code and message when TDLib returns an error. |
-| `td_json_client_send` | `(request)` | **Fire-and-forget.** Resolves `"Request sent successfully"` once the request is queued. With `startTdLib` running, TDLib's answer to the request is not delivered; only the updates it causes arrive on `tdlib-update`. |
+| `td_json_client_send` | `(request)` | **Fire-and-forget.** Resolves `"Request sent successfully"` once the request is queued. With `startTdLib` running, TDLib's answer to the request is not delivered; only the updates it causes arrive on `tdlib-update`. Use `invoke` when you need the answer. |
 | `td_json_client_receive` | `()` | Low-level mode only: returns the next response or update from a client made with `td_json_client_create`, waiting up to 10 s (rejects `RECEIVE_ERROR` when nothing came). Rejects with `RECEIVE_LOOP_ACTIVE` while `startTdLib` is running. |
 
 ## Text helpers

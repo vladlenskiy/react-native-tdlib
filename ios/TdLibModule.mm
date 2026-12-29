@@ -881,6 +881,36 @@ RCT_EXPORT_METHOD(td_json_client_send:(NSDictionary *)request
     }
 }
 
+// Sends any TDLib function and resolves with TDLib's JSON result. The module
+// owns @extra: sendTdLibRequest replaces the caller's one with its request id.
+RCT_EXPORT_METHOD(invoke:(NSDictionary *)request
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+    @try {
+        if ([self rejectIfNoClient:reject]) return;
+        if (![request isKindOfClass:[NSDictionary class]]) {
+            TdLibRejectInvalidInput(reject, @"request must be an object");
+            return;
+        }
+        NSString *type = TdLibNonBlankString(request[@"@type"]);
+        if (!type) {
+            TdLibRejectInvalidInput(reject, @"request[\"@type\"] must be a non-empty string");
+            return;
+        }
+        // Same rule as downloadFile: a synchronous download answers only when
+        // the file is done, so it gets no timeout.
+        id synchronous = request[@"synchronous"];
+        BOOL waitsForFile = [type isEqualToString:@"downloadFile"] &&
+            [synchronous isKindOfClass:[NSNumber class]] && [synchronous boolValue];
+        [self sendTdLibRequest:request
+                       timeout:waitsForFile ? kTdLibNoTimeout : kTdLibRequestTimeoutSeconds
+                       resolve:resolve
+                        reject:reject];
+    } @catch (NSException *exception) {
+        reject(@"INVOKE_EXCEPTION", exception.reason, nil);
+    }
+}
+
 RCT_EXPORT_METHOD(td_json_client_receive:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject) {
     [_clientLock lock];
     void *c = _client;
@@ -1440,13 +1470,33 @@ RCT_EXPORT_METHOD(getMessageThreadHistory:(double)chatId
 RCT_EXPORT_METHOD(getChatMessagePosition:(double)chatId
                   messageId:(double)messageId
                   threadId:(double)threadId
+                  filter:(NSString *)filter
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
+    if ([self rejectIfNoClient:reject]) return;
+    // TDLib rejects these filters in getChatMessagePosition (TdApi javadoc).
+    static NSSet<NSString *> *unsupported;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsupported = [NSSet setWithArray:@[
+            @"searchMessagesFilterEmpty",
+            @"searchMessagesFilterUnreadMention",
+            @"searchMessagesFilterUnreadReaction",
+            @"searchMessagesFilterUnreadPollVote",
+            @"searchMessagesFilterFailedToSend"
+        ]];
+    });
+    NSString *filterType = TdLibNonBlankString(filter);
+    if (!filterType || [unsupported containsObject:filterType]) {
+        TdLibRejectInvalidInput(reject, @"filter must be a SearchMessagesFilter supported by getChatMessagePosition, such as searchMessagesFilterPhotoAndVideo");
+        return;
+    }
+
     NSMutableDictionary *request = [@{
         @"@type": @"getChatMessagePosition",
         @"chat_id": @((long long)chatId),
         @"message_id": @((long long)messageId),
-        @"filter": @{@"@type": @"searchMessagesFilterEmpty"}
+        @"filter": @{@"@type": filterType}
     } mutableCopy];
 
     if (threadId != 0) {

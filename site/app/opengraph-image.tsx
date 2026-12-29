@@ -129,7 +129,7 @@ export default async function OG() {
               maxWidth: 980,
             }}
           >
-            Official TDLib. Prebuilt binaries. 51 typed methods. iOS + Android
+            Official TDLib. Prebuilt binaries. 55 typed methods. iOS + Android
             parity. No cmake.
           </div>
         </div>
