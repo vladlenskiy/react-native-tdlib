@@ -35,6 +35,20 @@ const mockMethods = {
   getMessageThread: jest.fn(),
   getMessageThreadHistory: jest.fn(),
   deleteMessages: jest.fn(),
+  sendPhoto: jest.fn(),
+  sendVideo: jest.fn(),
+  sendDocument: jest.fn(),
+  sendVoiceNote: jest.fn(),
+  editMessageText: jest.fn(),
+  editMessageCaption: jest.fn(),
+  forwardMessages: jest.fn(),
+  pinChatMessage: jest.fn(),
+  unpinChatMessage: jest.fn(),
+  sendChatAction: jest.fn(),
+  searchChatMessages: jest.fn(),
+  getForumTopics: jest.fn(),
+  getForumTopicHistory: jest.fn(),
+  createForumTopic: jest.fn(),
   addComment: jest.fn(),
   addChannelComment: jest.fn(),
   deleteComment: jest.fn(),
@@ -88,8 +102,8 @@ describe('react-native-tdlib', () => {
   });
 
   describe('method count', () => {
-    it('exports exactly 55 methods', () => {
-      expect(Object.keys(TdLib)).toHaveLength(55);
+    it('exports exactly 69 methods', () => {
+      expect(Object.keys(TdLib)).toHaveLength(69);
     });
   });
 
@@ -255,6 +269,266 @@ describe('react-native-tdlib', () => {
         777,
         'Agreed',
       );
+    });
+  });
+});
+
+describe('messaging methods', () => {
+  const CHAT = -1001234567890;
+
+  describe.each(['sendPhoto', 'sendVideo', 'sendDocument', 'sendVoiceNote'])(
+    '%s',
+    (method) => {
+      it('passes an empty options object when none is given', () => {
+        TdLib[method](CHAT, '/tmp/file.bin');
+        expect(mockMethods[method]).toHaveBeenLastCalledWith(CHAT, '/tmp/file.bin', {});
+      });
+
+      it('passes the options through', () => {
+        const options = { caption: 'Hi', replyToMessageId: 42 };
+        TdLib[method](CHAT, '/tmp/file.bin', options);
+        expect(mockMethods[method]).toHaveBeenLastCalledWith(CHAT, '/tmp/file.bin', options);
+      });
+
+      it('passes an empty options object for null', () => {
+        TdLib[method](CHAT, '/tmp/file.bin', null);
+        expect(mockMethods[method]).toHaveBeenLastCalledWith(CHAT, '/tmp/file.bin', {});
+      });
+
+      it('rejects INVALID_INPUT for options that are not a plain object', async () => {
+        mockMethods[method].mockClear();
+        for (const options of ['caption', 5, [], true]) {
+          await expect(TdLib[method](CHAT, '/tmp/file.bin', options)).rejects.toMatchObject({
+            code: 'INVALID_INPUT',
+            message: 'options must be an object',
+          });
+        }
+        expect(mockMethods[method]).not.toHaveBeenCalled();
+      });
+
+      it('returns the native promise', async () => {
+        mockMethods[method].mockResolvedValueOnce('{"@type":"message","id":1}');
+        await expect(TdLib[method](CHAT, '/tmp/file.bin')).resolves.toBe(
+          '{"@type":"message","id":1}',
+        );
+      });
+    },
+  );
+
+  it('passes every sendPhoto option through unchanged', () => {
+    const options = { caption: 'c', replyToMessageId: 7, width: 640, height: 480, hasSpoiler: true };
+    TdLib.sendPhoto(CHAT, '/p.jpg', options);
+    expect(mockMethods.sendPhoto).toHaveBeenLastCalledWith(CHAT, '/p.jpg', options);
+  });
+
+  it('passes every sendVideo option through unchanged', () => {
+    const options = {
+      caption: 'c',
+      replyToMessageId: 7,
+      duration: 12,
+      width: 1280,
+      height: 720,
+      supportsStreaming: true,
+      hasSpoiler: false,
+    };
+    TdLib.sendVideo(CHAT, '/v.mp4', options);
+    expect(mockMethods.sendVideo).toHaveBeenLastCalledWith(CHAT, '/v.mp4', options);
+  });
+
+  it('passes sendDocument disableContentTypeDetection through', () => {
+    TdLib.sendDocument(CHAT, '/d.pdf', { disableContentTypeDetection: true });
+    expect(mockMethods.sendDocument).toHaveBeenLastCalledWith(CHAT, '/d.pdf', {
+      disableContentTypeDetection: true,
+    });
+  });
+
+  it('passes sendVoiceNote duration through', () => {
+    TdLib.sendVoiceNote(CHAT, '/n.ogg', { duration: 3 });
+    expect(mockMethods.sendVoiceNote).toHaveBeenLastCalledWith(CHAT, '/n.ogg', { duration: 3 });
+  });
+
+  it('delegates editMessageText', () => {
+    TdLib.editMessageText(CHAT, 55, 'Edited');
+    expect(mockMethods.editMessageText).toHaveBeenLastCalledWith(CHAT, 55, 'Edited');
+  });
+
+  it('delegates editMessageCaption, including an empty caption', () => {
+    TdLib.editMessageCaption(CHAT, 55, 'New caption');
+    expect(mockMethods.editMessageCaption).toHaveBeenLastCalledWith(CHAT, 55, 'New caption');
+    TdLib.editMessageCaption(CHAT, 55, '');
+    expect(mockMethods.editMessageCaption).toHaveBeenLastCalledWith(CHAT, 55, '');
+  });
+
+  it('delegates forwardMessages with an empty options object by default', () => {
+    TdLib.forwardMessages(CHAT, 777, [1, 2, 3]);
+    expect(mockMethods.forwardMessages).toHaveBeenLastCalledWith(CHAT, 777, [1, 2, 3], {});
+  });
+
+  it('delegates forwardMessages with options', () => {
+    TdLib.forwardMessages(CHAT, 777, [5], { sendCopy: true, removeCaption: true });
+    expect(mockMethods.forwardMessages).toHaveBeenLastCalledWith(CHAT, 777, [5], {
+      sendCopy: true,
+      removeCaption: true,
+    });
+  });
+
+  it('delegates pinChatMessage with an empty options object by default', () => {
+    TdLib.pinChatMessage(CHAT, 55);
+    expect(mockMethods.pinChatMessage).toHaveBeenLastCalledWith(CHAT, 55, {});
+  });
+
+  it('delegates pinChatMessage with options', () => {
+    TdLib.pinChatMessage(CHAT, 55, { disableNotification: true, onlyForSelf: false });
+    expect(mockMethods.pinChatMessage).toHaveBeenLastCalledWith(CHAT, 55, {
+      disableNotification: true,
+      onlyForSelf: false,
+    });
+  });
+
+  it('delegates unpinChatMessage', () => {
+    TdLib.unpinChatMessage(CHAT, 55);
+    expect(mockMethods.unpinChatMessage).toHaveBeenLastCalledWith(CHAT, 55);
+  });
+
+  it('delegates sendChatAction with the action name', () => {
+    TdLib.sendChatAction(CHAT, 'typing');
+    expect(mockMethods.sendChatAction).toHaveBeenLastCalledWith(CHAT, 'typing');
+    TdLib.sendChatAction(CHAT, 'cancel');
+    expect(mockMethods.sendChatAction).toHaveBeenLastCalledWith(CHAT, 'cancel');
+  });
+
+  describe('searchChatMessages', () => {
+    it('passes an empty options object when none is given', () => {
+      TdLib.searchChatMessages(CHAT, 'invoice');
+      expect(mockMethods.searchChatMessages).toHaveBeenLastCalledWith(CHAT, 'invoice', {});
+    });
+
+    it('passes paging options through', () => {
+      const options = { fromMessageId: 99, offset: -5, limit: 20 };
+      TdLib.searchChatMessages(CHAT, '', options);
+      expect(mockMethods.searchChatMessages).toHaveBeenLastCalledWith(CHAT, '', options);
+    });
+
+    it('adds the searchMessagesFilter prefix to a short filter name', () => {
+      TdLib.searchChatMessages(CHAT, '', { filter: 'photoAndVideo', limit: 10 });
+      expect(mockMethods.searchChatMessages).toHaveBeenLastCalledWith(CHAT, '', {
+        filter: 'searchMessagesFilterPhotoAndVideo',
+        limit: 10,
+      });
+    });
+
+    it('keeps a full filter name', () => {
+      TdLib.searchChatMessages(CHAT, 'x', { filter: 'searchMessagesFilterDocument' });
+      expect(mockMethods.searchChatMessages).toHaveBeenLastCalledWith(CHAT, 'x', {
+        filter: 'searchMessagesFilterDocument',
+      });
+    });
+
+    it('leaves a missing or empty filter alone', () => {
+      TdLib.searchChatMessages(CHAT, 'x', { filter: '' });
+      expect(mockMethods.searchChatMessages).toHaveBeenLastCalledWith(CHAT, 'x', { filter: '' });
+      TdLib.searchChatMessages(CHAT, 'x', { limit: 5 });
+      expect(mockMethods.searchChatMessages).toHaveBeenLastCalledWith(CHAT, 'x', { limit: 5 });
+    });
+
+    it('does not change the caller options object', () => {
+      const options = { filter: 'url' };
+      TdLib.searchChatMessages(CHAT, '', options);
+      expect(options).toEqual({ filter: 'url' });
+    });
+  });
+
+  describe('forum topics', () => {
+    it('delegates getForumTopics with an empty options object by default', () => {
+      TdLib.getForumTopics(CHAT);
+      expect(mockMethods.getForumTopics).toHaveBeenLastCalledWith(CHAT, {});
+    });
+
+    it('delegates getForumTopics with paging options', () => {
+      const options = {
+        query: 'news',
+        limit: 20,
+        offsetDate: 1700000000,
+        offsetMessageId: 12345,
+        offsetForumTopicId: 9,
+      };
+      TdLib.getForumTopics(CHAT, options);
+      expect(mockMethods.getForumTopics).toHaveBeenLastCalledWith(CHAT, options);
+    });
+
+    it('delegates getForumTopicHistory with an empty options object by default', () => {
+      TdLib.getForumTopicHistory(CHAT, 3);
+      expect(mockMethods.getForumTopicHistory).toHaveBeenLastCalledWith(CHAT, 3, {});
+    });
+
+    it('delegates getForumTopicHistory with options', () => {
+      const options = { fromMessageId: 100, offset: -2, limit: 10 };
+      TdLib.getForumTopicHistory(CHAT, 3, options);
+      expect(mockMethods.getForumTopicHistory).toHaveBeenLastCalledWith(CHAT, 3, options);
+    });
+
+    it('delegates createForumTopic with an empty options object by default', () => {
+      TdLib.createForumTopic(CHAT, 'Releases');
+      expect(mockMethods.createForumTopic).toHaveBeenLastCalledWith(CHAT, 'Releases', {});
+    });
+
+    it('delegates createForumTopic with an icon color', () => {
+      TdLib.createForumTopic(CHAT, 'Releases', { iconColor: 0xffd67e });
+      expect(mockMethods.createForumTopic).toHaveBeenLastCalledWith(CHAT, 'Releases', {
+        iconColor: 0xffd67e,
+      });
+    });
+  });
+
+  describe.each([
+    ['forwardMessages', (o) => TdLib.forwardMessages(CHAT, 777, [1], o)],
+    ['pinChatMessage', (o) => TdLib.pinChatMessage(CHAT, 55, o)],
+    ['searchChatMessages', (o) => TdLib.searchChatMessages(CHAT, 'x', o)],
+    ['getForumTopics', (o) => TdLib.getForumTopics(CHAT, o)],
+    ['getForumTopicHistory', (o) => TdLib.getForumTopicHistory(CHAT, 3, o)],
+    ['createForumTopic', (o) => TdLib.createForumTopic(CHAT, 'Releases', o)],
+  ])('%s options', (method, call) => {
+    it('passes an empty options object for null', () => {
+      call(null);
+      expect(mockMethods[method].mock.lastCall.at(-1)).toEqual({});
+    });
+
+    it('rejects INVALID_INPUT for options that are not a plain object', async () => {
+      mockMethods[method].mockClear();
+      for (const options of ['text', 5, [], false]) {
+        await expect(call(options)).rejects.toMatchObject({
+          code: 'INVALID_INPUT',
+          message: 'options must be an object',
+        });
+      }
+      expect(mockMethods[method]).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('downloadFile', () => {
+    it('passes an empty options object when none is given', () => {
+      TdLib.downloadFile(10);
+      expect(mockMethods.downloadFile).toHaveBeenLastCalledWith(10, {});
+    });
+
+    it('passes download options through', () => {
+      const options = { priority: 32, synchronous: false, offset: 1024, limit: 4096 };
+      TdLib.downloadFile(10, options);
+      expect(mockMethods.downloadFile).toHaveBeenLastCalledWith(10, options);
+    });
+
+    it('passes an empty options object for null', () => {
+      TdLib.downloadFile(10, null);
+      expect(mockMethods.downloadFile).toHaveBeenLastCalledWith(10, {});
+    });
+
+    it('rejects INVALID_INPUT for options that are not a plain object', async () => {
+      mockMethods.downloadFile.mockClear();
+      await expect(TdLib.downloadFile(10, true)).rejects.toMatchObject({
+        code: 'INVALID_INPUT',
+        message: 'options must be an object',
+      });
+      expect(mockMethods.downloadFile).not.toHaveBeenCalled();
     });
   });
 });

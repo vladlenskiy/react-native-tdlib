@@ -22,12 +22,37 @@ function normalizeMessageFilter(filter) {
   return FILTER_PREFIX + filter.charAt(0).toUpperCase() + filter.slice(1);
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 // Codegen throws synchronously on Android when a ReadableMap argument is not a
 // plain object. Pass null instead, which native rejects with INVALID_INPUT.
 function normalizeRequest(request) {
-  return request !== null && typeof request === "object" && !Array.isArray(request)
-    ? request
-    : null;
+  return isPlainObject(request) ? request : null;
+}
+
+function invalidInput(message) {
+  const error = new Error(message);
+  error.code = "INVALID_INPUT";
+  return Promise.reject(error);
+}
+
+// Options are optional, so a missing or null one becomes {}. Anything else
+// that is not a plain object rejects here: codegen would throw synchronously
+// on Android, and a dropped argument (a reply id or a caption passed where the
+// options go) must not send silently.
+function withOptions(options, call) {
+  if (options === undefined || options === null) return call({});
+  if (!isPlainObject(options)) return invalidInput("options must be an object");
+  return call(options);
+}
+
+// searchChatMessages takes the filter with or without the prefix, like
+// getChatMessagePosition. The caller's object is not changed.
+function normalizeSearchFilter(opts) {
+  if (typeof opts.filter !== "string" || opts.filter === "") return opts;
+  return { ...opts, filter: normalizeMessageFilter(opts.filter) };
 }
 
 export default {
@@ -81,6 +106,46 @@ export default {
   getMessageThreadHistory: TdLibModule.getMessageThreadHistory,
   deleteMessages: (chatId, messageIds, revoke = true) =>
     TdLibModule.deleteMessages(chatId, messageIds, revoke),
+  sendPhoto: (chatId, path, options) =>
+    withOptions(options, (opts) => TdLibModule.sendPhoto(chatId, path, opts)),
+  sendVideo: (chatId, path, options) =>
+    withOptions(options, (opts) => TdLibModule.sendVideo(chatId, path, opts)),
+  sendDocument: (chatId, path, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.sendDocument(chatId, path, opts),
+    ),
+  sendVoiceNote: (chatId, path, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.sendVoiceNote(chatId, path, opts),
+    ),
+  editMessageText: TdLibModule.editMessageText,
+  editMessageCaption: TdLibModule.editMessageCaption,
+  forwardMessages: (chatId, fromChatId, messageIds, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.forwardMessages(chatId, fromChatId, messageIds, opts),
+    ),
+  pinChatMessage: (chatId, messageId, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.pinChatMessage(chatId, messageId, opts),
+    ),
+  unpinChatMessage: TdLibModule.unpinChatMessage,
+  sendChatAction: TdLibModule.sendChatAction,
+  searchChatMessages: (chatId, query, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.searchChatMessages(chatId, query, normalizeSearchFilter(opts)),
+    ),
+
+  // Forum topics
+  getForumTopics: (chatId, options) =>
+    withOptions(options, (opts) => TdLibModule.getForumTopics(chatId, opts)),
+  getForumTopicHistory: (chatId, forumTopicId, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.getForumTopicHistory(chatId, forumTopicId, opts),
+    ),
+  createForumTopic: (chatId, name, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.createForumTopic(chatId, name, opts),
+    ),
 
   // Comments
   addComment: TdLibModule.addComment,
@@ -105,7 +170,8 @@ export default {
   getUsersCompat: TdLibModule.getUsersCompat,
 
   // File Operations
-  downloadFile: TdLibModule.downloadFile,
+  downloadFile: (fileId, options) =>
+    withOptions(options, (opts) => TdLibModule.downloadFile(fileId, opts)),
   downloadFileByRemoteId: TdLibModule.downloadFileByRemoteId,
   cancelDownloadFile: TdLibModule.cancelDownloadFile,
   cancelDownloadByRemoteId: TdLibModule.cancelDownloadByRemoteId,

@@ -30,4 +30,23 @@ describe('TurboModule spec', () => {
   it('declares each method once', () => {
     expect(new Set(specMethods).size).toBe(specMethods.length);
   });
+
+  // index.js always passes an object for these, so the spec must take one.
+  it.each([
+    'sendPhoto',
+    'sendVideo',
+    'sendDocument',
+    'sendVoiceNote',
+    'forwardMessages',
+    'pinChatMessage',
+    'searchChatMessages',
+    'getForumTopics',
+    'getForumTopicHistory',
+    'createForumTopic',
+    'downloadFile',
+  ])('declares %s with a trailing options object', (name) => {
+    const match = specBody.match(new RegExp(`^\\s+${name}\\(([^)]*)\\)`, 'm'));
+    expect(match).not.toBeNull();
+    expect(match[1].replace(/\s+/g, ' ').trim()).toMatch(/options: UnsafeObject,?$/);
+  });
 });
