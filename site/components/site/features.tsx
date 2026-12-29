@@ -134,7 +134,7 @@ export function Features() {
             title="Load, send, react — one-liners on both platforms."
             body={
               <>
-                All 69 methods — chats, messages, media, forum topics,
+                All 75 methods — chats, messages, media, forum topics,
                 reactions, replies, files, options, users — are wrapped, typed,
                 and tested on iOS and Android. Same signatures, same error codes, same JSON shapes.
               </>
@@ -193,7 +193,7 @@ export function Features() {
             title="The whole TDLib surface is one call away."
             body={
               <>
-                69 methods are wrapped with typed signatures. Everything else —{" "}
+                75 methods are wrapped with typed signatures. Everything else —{" "}
                 <span className="font-mono text-foreground">setChatTitle</span>,{" "}
                 <span className="font-mono text-foreground">searchMessages</span>,{" "}
                 <span className="font-mono text-foreground">setProfilePhoto</span>,

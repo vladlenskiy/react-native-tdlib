@@ -39,7 +39,7 @@
 
 Building a Telegram client should not start with an hour-long TDLib compile. This library ships **prebuilt** TDLib binaries for iOS (`xcframework`, device + simulator) and Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`), wraps the whole API in a single RN module, and streams every update to JS through `NativeEventEmitter`.
 
-- 🚀 **69 first-class methods** — auth, chats, messages, media, forum topics, reactions, files, options, users, plus `invoke` for any other TDLib function.
+- 🚀 **75 first-class methods** — auth, chats, members, messages, media and albums, message links, forum topics, reactions, files, options, users, plus `invoke` for any other TDLib function.
 - 🔄 **Real-time updates** — new messages, typing, read receipts, download progress, reactions.
 - 🧩 **Cross-platform parity** — iOS and Android emit the same TDLib JSON shape. Write once.
 - 🟦 **Fully typed** — `.d.ts` covers every method, event and result.
@@ -108,8 +108,8 @@ _Using `react-native-tdlib` in production?_ Open a PR adding your project here, 
 ## Documentation
 
 - **[Getting Started →](./docs/getting-started.md)** — install, auth flow, first chat.
-- **[API Reference →](./docs/api-reference.md)** — all 69 methods, grouped.
-- **[Cookbook →](./docs/cookbook.md)** — practical recipes (messages, media, editing, forwarding, search, forum topics, reactions, files, options, typing).
+- **[API Reference →](./docs/api-reference.md)** — all 75 methods, grouped.
+- **[Cookbook →](./docs/cookbook.md)** — practical recipes (messages, media, albums, editing, forwarding, muting, message links, search, members, forum topics, reactions, files, options, typing, an encrypted database).
 - **[Events →](./docs/events.md)** — `tdlib-update` stream, update types cheatsheet.
 - **[Platform Parity →](./docs/platform-parity.md)** — how iOS and Android stay in sync.
 - **[Migrating to 3.0 →](./docs/migrating-to-3.md)** — New Architecture only, what changes for apps on 2.x.
