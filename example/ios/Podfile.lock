@@ -1421,7 +1421,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
     - Yoga
-  - react-native-tdlib (2.5.0):
+  - react-native-tdlib (3.0.0):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -2161,7 +2161,7 @@ SPEC CHECKSUMS:
   React-microtasksnativemodule: f4a22f45bcc50620d8125ec65f6a9a5b5a64fe55
   React-mutationobservernativemodule: 99d454b54ece6ce25325cd5b14fcf5c5fbc43ab4
   react-native-safe-area-context: 56700b839169ce88ffcec68c40447916fe512462
-  react-native-tdlib: 16b94606ba2266eda52758e7b1a4be01f1ffd237
+  react-native-tdlib: aba35d4ad2a35ea61c52549ee66fb015074f13a4
   React-NativeModulesApple: 7e06f2afe67d07bb332be671993683e3265b67dc
   React-networking: 2f67c1ac489f080355a0a16ce5f4312fd603152c
   React-oscompat: 040a591fb237ed29ffe2fc09d01f901203c1f895

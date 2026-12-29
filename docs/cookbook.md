@@ -152,7 +152,8 @@ const placeholder = photo.minithumbnail?.data
 await TdLib.setOption('online', {type: 'boolean', value: true});
 
 const version = await TdLib.getOption('version');
-// '1.8.51', etc. All values are returned as strings.
+// '1.8.71', etc. All values are returned as strings:
+// booleans as 'true'/'false', integers as decimal digits, null for empty.
 ```
 
 Available types: `string`, `integer`, `boolean`, `empty` (reset a previously set option).
@@ -168,7 +169,7 @@ Use `searchPublicChat(username)` for exact `@username` lookups.
 
 ## Executing synchronous TDLib functions
 
-Some TDLib functions don't need the client (they're pure helpers). Use `td_json_client_execute`:
+Some TDLib functions are pure helpers that run synchronously and don't need a login. Use `td_json_client_execute`; it still needs a client, so call `startTdLib` (or `td_json_client_create`) first:
 
 ```ts
 const res = await TdLib.td_json_client_execute({
@@ -178,7 +179,9 @@ const res = await TdLib.td_json_client_execute({
 const entities = JSON.parse(res).entities;
 ```
 
-Or use the dedicated helper:
+If TDLib returns an `error` object, the promise rejects with TDLib's code and message.
+
+Or use the dedicated helper, which also works before `startTdLib`:
 
 ```ts
 const res = await TdLib.getTextEntities(
@@ -189,7 +192,7 @@ const entities = JSON.parse(res).entities;
 
 ## Calling anything TDLib supports
 
-If a function isn't yet wrapped with a dedicated method, use `td_json_client_send` — it's fire-and-forget, and the response (or update) arrives via the usual `tdlib-update` stream:
+If a function isn't yet wrapped with a dedicated method, use `td_json_client_send`. It's fire-and-forget: TDLib's response to the request is not delivered, and only the updates the request causes arrive on the usual `tdlib-update` stream (here `updateChatTitle`):
 
 ```ts
 TdLib.td_json_client_send({

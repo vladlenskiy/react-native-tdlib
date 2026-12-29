@@ -16,6 +16,9 @@ android {
     defaultConfig {
         minSdkVersion safeExtGet('minSdkVersion', 24)
         targetSdkVersion safeExtGet('targetSdkVersion', 36)
+        // Keep rules for apps that minify their release build (TDLib's JNI
+        // code and TdLibJson look classes and fields up by name).
+        consumerProguardFiles 'proguard-rules.pro'
     }
 
     sourceSets {

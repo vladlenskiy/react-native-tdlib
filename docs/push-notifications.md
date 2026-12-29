@@ -4,29 +4,39 @@
 
 TDLib delivers **end-to-end encrypted** pushes over FCM (Android) and APNs (iOS). Google and Apple never see message content — your app decrypts the payload locally.
 
-> `registerDevice` and `processPushNotification` are not yet wrapped as first-class methods. Use `td_json_client_send` — it's fire-and-forget and works for any TDLib function. Note: on Android, both need entries in the `convertMapToFunction` whitelist in [`TdLibModule.java`](../android/src/main/java/com/reactnativetdlib/tdlibclient/TdLibModule.java) — not yet added.
+> `registerDevice` and `processPushNotification` are not yet wrapped as first-class methods. Use `td_json_client_send`, which accepts any TDLib function on both platforms. It is fire-and-forget: the `pushReceiverId` that `registerDevice` returns is not delivered back to JS, and a TDLib error for the request is not reported.
 
 ## 1. Register the device token
 
 On Android, install [`@react-native-firebase/messaging`](https://rnfirebase.io/messaging/usage). On iOS, Firebase works too, or use `PushNotificationIOS`.
 
 ```ts
+import {Platform} from 'react-native';
 import TdLib from 'react-native-tdlib';
 import messaging from '@react-native-firebase/messaging';
 
 async function registerPushes() {
   await messaging().requestPermission();
-  const token = await messaging().getToken();
+  // The token types have different fields. A misspelled field is ignored,
+  // so TDLib would get an empty token, and td_json_client_send does not
+  // report errors.
+  const device_token = Platform.OS === 'ios'
+    ? {
+        '@type': 'deviceTokenApplePush',
+        device_token: await messaging().getAPNSToken(), // APNs token, not the FCM one
+        is_app_sandbox: __DEV__, // true when the build uses the APNs sandbox
+      }
+    : {
+        '@type': 'deviceTokenFirebaseCloudMessaging',
+        token: await messaging().getToken(),
+        encrypt: true,           // E2E encryption — required for privacy
+      };
+  // VoIP pushes use deviceTokenApplePushVoIP:
+  // {device_token, is_app_sandbox, encrypt}.
 
   TdLib.td_json_client_send({
     '@type': 'registerDevice',
-    device_token: {
-      '@type': Platform.OS === 'ios'
-        ? 'deviceTokenApplePush'              // or "deviceTokenApplePushVoIP"
-        : 'deviceTokenFirebaseCloudMessaging',
-      token,
-      encrypt: true,    // E2E encryption — required for privacy
-    },
+    device_token,
     other_user_ids: [], // user IDs of other accounts on the device, if any
   });
 }

@@ -44,6 +44,25 @@ public final class TdLibJson {
         return GSON.toJson(obj);
     }
 
+    /**
+     * Like toJson, plus the caller's "@extra", which TDLib's JSON interface
+     * echoes back in the result of a request. Used for td_json_client_receive.
+     */
+    public static String toJsonWithExtra(Object obj, Object extra) {
+        if (extra == null) return toJson(obj);
+        JsonElement tree = GSON.toJsonTree(obj);
+        if (!tree.isJsonObject()) return GSON.toJson(tree);
+        // JS numbers arrive as Double; send 7 back as 7, not 7.0.
+        if (extra instanceof Double) {
+            double d = (Double) extra;
+            if (d == Math.rint(d) && Math.abs(d) < 0x1p53) {
+                extra = (long) d;
+            }
+        }
+        tree.getAsJsonObject().add("@extra", GSON.toJsonTree(extra));
+        return GSON.toJson(tree);
+    }
+
     private static final class TdApiSerializer implements JsonSerializer<TdApi.Object> {
         // Inner Gson: snake_case + this serializer disabled (to avoid recursion on the top object).
         // For nested TdApi.Object values, Gson re-invokes this serializer via context.serialize.
