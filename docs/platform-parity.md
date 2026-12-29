@@ -5,10 +5,12 @@ This bridge aims for **identical JS-visible behaviour** on iOS and Android. If y
 ## What "parity" means here
 
 - **One event name**: both platforms emit updates on `tdlib-update`. No `TDLibUpdate` vs `tdlib-update`, no legacy aliases.
-- **Identical payload shape**: `{type: string, raw: string}`. `type` is the camelCase TDLib name (`updateNewMessage`, `updateFile`, …); `raw` is canonical TDLib JSON — `@type` markers, snake_case keys everywhere.
-- **Same error codes and messages** for rejected promises.
+- **Identical payload shape**: `{type: string, raw: string}`. `type` is the camelCase TDLib name (`updateNewMessage`, `updateFile`, …); `raw` is TDLib JSON — `@type` markers, snake_case keys everywhere. Android still writes `int64` and `bytes` fields differently, see [Known divergences](#known-divergences).
+- **Same error codes and messages** for rejected promises. A TDLib error rejects with TDLib's numeric code as a string (`"400"`, `"404"`, …) and its message; local failures use `CLIENT_NOT_INITIALIZED`, `INVALID_INPUT` and `MODULE_INVALIDATED`. See [Errors](./api-reference.md#errors).
 - **Same method signatures** across the native modules — when a JS call crosses the bridge, the order and types of arguments match.
-- **Fire-and-forget semantics** for `td_json_client_send` — it resolves immediately with `"Request sent successfully"` on both platforms. Responses, when relevant, arrive via the update stream.
+- **Fire-and-forget semantics** for `td_json_client_send` — it resolves immediately with `"Request sent successfully"` on both platforms. With `startTdLib` running, TDLib's answer to the request is dropped and only updates arrive on `tdlib-update`. In low-level mode (`td_json_client_create` without `startTdLib`) answers and updates come from `td_json_client_receive`.
+- **Same option format**: `getOption` returns booleans as `"true"`/`"false"` and integers as decimal strings.
+- **Same TDLib log verbosity**: 0 (fatal errors only) by default.
 
 ## How it's implemented
 
@@ -16,7 +18,7 @@ This bridge aims for **identical JS-visible behaviour** on iOS and Android. If y
 
 The iOS module uses TDLib's **native C JSON interface** directly (`td_json_client_send` / `td_json_client_receive`). The receive loop runs on a background queue, reads raw JSON strings from TDLib, and emits them as `tdlib-update` events unchanged. That means `raw` is already canonical TDLib JSON — no conversion needed.
 
-For request correlation (matching a JS promise to its response), every outgoing request gets an auto-generated `@extra` field; the receive loop looks it up in a pending-promise table.
+For request correlation (matching a JS promise to its response), every request sent by a high-level method gets an auto-generated `@extra` field; the receive loop looks it up in a pending-promise table. A response whose `@type` is `error` rejects the promise. `td_json_client_send` requests are not in that table, so their responses are dropped.
 
 ### Android
 
@@ -27,11 +29,27 @@ The Android module uses TDLib's **typed Java bindings** (`TdApi.Object` tree). T
    - Injects `@type` with the lowercase-first-letter class name (e.g. `MessageText` → `"messageText"`).
    - Recursively re-enriches nested `TdApi.Object` fields and `TdApi.Object[]` arrays, so every level of the tree has its `@type`.
 
-The result is byte-compatible with iOS-emitted JSON.
+The result matches iOS-emitted JSON in names and `@type` markers. `int64` and `bytes` values still differ, see [Known divergences](#known-divergences).
+
+Requests go the other way through the same Gson: `td_json_client_send` re-serialises the JS object and lets the `@type` discriminator pick the `TdApi.Function` subclass, so any TDLib function in the bundled schema is accepted, except functions with a `bytes` field. Each high-level method checks the result for `TdApi.Error` and rejects with its code and message, the same way the iOS receive loop does.
 
 ## Known divergences
 
-None currently intended. A few historical gotchas that are already fixed:
+- **Request timeout** — iOS rejects a high-level request that TDLib has not answered within 60 s with `TDLIB_TIMEOUT`. `downloadFile` and `downloadFileByRemoteId` are exempt and wait for TDLib, as on Android. Android has no general timeout; only `getChats` and `searchChats` reject after 10 s, with `GET_CHATS_TIMEOUT` / `SEARCHCHATS_TIMEOUT`.
+- **Requests pending when the client closes** — iOS rejects them with `CLIENT_CLOSED`. On Android TDLib answers them with an error, so they reject with its numeric code.
+- **`int64` and `bytes` in Android JSON** — TDLib JSON (iOS) writes `int64` values as strings and `bytes` as base64 strings. Android writes `int64` as JSON numbers, which lose precision above 2^53 in JS, and `bytes` as arrays of numbers. Android's `td_json_client_send` also cannot parse a request whose function has a `bytes` field: Gson expects a number array where TDLib JSON has a base64 string.
+
+Historical gotchas that are already fixed:
+
+- **TDLib errors as success on Android** — most Android methods resolved a TDLib `error` object as `{raw: '{"@type":"error",…}'}` or a JSON string. They now reject like iOS, with `code` set to TDLib's numeric error code as a string and `message` set to TDLib's message.
+- **Android error codes** — Android used its own codes (`TDLIB_PARAMS_ERROR`, `VERIFY_PHONE_NUMBER_ERROR`, `DOWNLOAD_ERROR`, …) where iOS used TDLib's numeric code, and some methods used `NO_CLIENT` instead of `CLIENT_NOT_INITIALIZED`. Both now use the codes in [Errors](./api-reference.md#errors).
+- **Crashes on missing arguments** — iOS threw on `null`/`undefined` strings put into a request, and Android could hit a `NullPointerException`. Both now reject with `INVALID_INPUT`.
+- **`getOption` booleans** — iOS returned `"1"`/`"0"`; both platforms now return `"true"`/`"false"`.
+- **`getUserFull` on Android** — called `getUser` and returned a `user` object. It now returns `userFullInfo`, as on iOS.
+- **`td_json_client_execute` / `getTextEntities` errors** — iOS resolved a TDLib error; both platforms now reject.
+- **Failed `startTdLib`** — a call whose parameters TDLib rejected left a half-started client, and the next call resolved `"TDLib already started"` without sending parameters. The failed client is now closed and the next call starts over.
+- **`startTdLib` right after `logout`** — resolved `"TDLib already started"` and then lost the client when the close finished. It now waits for the old client to close and starts a new one.
+- **Log verbosity** — Android set TDLib's log verbosity to 5 (debug); it is 0 on both platforms.
 
 - **`sendMessage` with reply** — now takes `replyToMessageId` as a third parameter on both platforms.
 - **`viewMessages` source** — uses `messageSourceChatHistory` on both platforms; previously Android used `messageSourceChatList`, which TDLib does not treat as "read".
@@ -42,6 +60,6 @@ None currently intended. A few historical gotchas that are already fixed:
 
 ## When you call something not yet wrapped
 
-Prefer `TdLib.td_json_client_send({...})` over writing platform-specific code. Android internally converts your JSON into the right `TdApi.Function` subclass — as long as the `@type` is in the conversion whitelist in `convertMapToFunction`. Currently supported raw functions include: `downloadFile`, `sendChatAction`, `viewMessages`, `addMessageReaction`, `removeMessageReaction`, `getAuthorizationState`, `getChat`, `getMessage`, `getChatHistory`, `searchPublicChat`, `setAuthenticationPhoneNumber`, `checkAuthenticationCode`, `close`.
+Prefer `TdLib.td_json_client_send({...})` over writing platform-specific code. Both platforms accept any TDLib function: iOS passes your JSON to TDLib as is, Android converts it to the matching `TdApi.Function` class by its `@type`. The exception is a function with a `bytes` field, which Android cannot parse yet (see [Known divergences](#known-divergences)).
 
-Need another? Two-liner PR — add a case to `convertMapToFunction`.
+The call is fire-and-forget on both platforms. With `startTdLib` running you see the effects of the request as updates on `tdlib-update` (for example `updateFile` after `downloadFile`, `updateChatTitle` after `setChatTitle`), but not the response object itself, and not an error if TDLib rejects the request. When you need the result, use a wrapped method.

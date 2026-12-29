@@ -1,3 +1,12 @@
+/**
+ * Errors: every method rejects with a string `code` and a `message`.
+ * A TDLib error rejects with TDLib's numeric error code as a string
+ * (e.g. "400") and TDLib's message; it never resolves as success.
+ * Local failures use CLIENT_NOT_INITIALIZED, INVALID_INPUT and
+ * MODULE_INVALIDATED. These codes are the same on iOS and Android; a few
+ * others are platform-specific (iOS CLIENT_CLOSED and TDLIB_TIMEOUT, see
+ * docs/api-reference.md#errors).
+ */
 declare module "react-native-tdlib" {
   // ==================== Input Types ====================
 
@@ -61,10 +70,30 @@ declare module "react-native-tdlib" {
 
   // ==================== Base API ====================
 
+  /**
+   * Create a client without sending TDLib parameters (low-level mode).
+   * Don't combine with startTdLib, which creates its own client.
+   */
   export function td_json_client_create(): Promise<string>;
+  /**
+   * Fire-and-forget: resolves "Request sent successfully" once queued.
+   * With startTdLib running, TDLib's response is not delivered; only the
+   * updates the request causes arrive on 'tdlib-update'. In low-level mode
+   * read responses with td_json_client_receive.
+   */
   export function td_json_client_send(request: Record<string, unknown>): Promise<string>;
+  /**
+   * Run a synchronous TDLib function. Needs a client (startTdLib or
+   * td_json_client_create); getTextEntities does not. Rejects with the
+   * TDLib code and message when TDLib returns an error.
+   */
   export function td_json_client_execute(request: Record<string, unknown>): Promise<string>;
+  /**
+   * Low-level mode only: next response or update, waiting up to 10 s.
+   * Rejects RECEIVE_LOOP_ACTIVE while startTdLib is running.
+   */
   export function td_json_client_receive(): Promise<string>;
+  /** Rejects with the TDLib code and message on a TDLib error. */
   export function getTextEntities(text: string): Promise<string>;
 
   // ==================== Options ====================
@@ -76,7 +105,8 @@ declare module "react-native-tdlib" {
 
   /**
    * Get a TDLib option value by name.
-   * Returns the value as a string, or null for empty options.
+   * Returns the value as a string ("true"/"false" for booleans, decimal
+   * digits for integers), or null for empty options.
    */
   export function getOption(name: string): Promise<string | null>;
 
@@ -106,6 +136,12 @@ declare module "react-native-tdlib" {
 
   // ==================== Auth ====================
 
+  /**
+   * Start TDLib and send the parameters. Resolves "TDLib already started"
+   * when a client is running and TDLib accepted its parameters. After a
+   * failed call the next call starts a new client; during logout/destroy
+   * it waits for the old client to close, then starts a new one.
+   */
   export function startTdLib(parameters: TdLibParameters): Promise<string>;
   export function login(userDetails: UserDetails): Promise<string>;
   export function verifyPhoneNumber(otp: string): Promise<string>;
@@ -147,6 +183,11 @@ declare module "react-native-tdlib" {
     messageIds: number[],
     forceRead: boolean,
   ): Promise<string>;
+  /**
+   * Currently always rejects with TDLib error 400: it sends
+   * searchMessagesFilterEmpty, which TDLib does not accept here. A later
+   * release adds a filter argument.
+   */
   export function getChatMessagePosition(
     chatId: number,
     messageId: number,
@@ -212,6 +253,7 @@ declare module "react-native-tdlib" {
   // ==================== User Operations ====================
 
   export function getUserProfile(userId: number): Promise<string>;
+  /** JSON of TDLib userFullInfo (use getUserProfile for the user object). */
   export function getUserFull(userId: number): Promise<string>;
   export function getUserProfilePhotos(
     userId: number,
@@ -222,7 +264,9 @@ declare module "react-native-tdlib" {
 
   // ==================== File Operations ====================
 
+  /** Synchronous download: resolves when the whole file is local, no timeout. */
   export function downloadFile(fileId: number): Promise<TdRawResult>;
+  /** Synchronous download by remote id, no timeout. */
   export function downloadFileByRemoteId(remoteId: string): Promise<TdRawResult>;
   export function cancelDownloadFile(
     fileId: number,

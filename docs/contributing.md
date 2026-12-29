@@ -87,7 +87,7 @@ Contributions written with an AI agent are welcome. Tick the disclosure box in t
 ## Style
 
 - Don't add dependencies. The library is zero-dep on purpose.
-- Don't leak native errors — always map to a stable JS error code and message.
+- Errors follow [the error contract](./api-reference.md#errors): reject a TDLib error with its numeric code as a string (`String(error.code)`) and TDLib's message, and use `CLIENT_NOT_INITIALIZED` / `INVALID_INPUT` for local failures. Don't invent per-method codes for these cases.
 - Prefer fire-and-forget for anything called from hot paths (list rendering, typing) — heavy waiting is a lag waiting to happen.
 
 ## Releasing

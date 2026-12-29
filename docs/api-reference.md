@@ -4,17 +4,50 @@ All methods return `Promise`. Legacy methods resolve with a JSON string; newer m
 
 The authoritative contract is [`index.d.ts`](../index.d.ts). This page is a readable overview grouped by purpose.
 
+## Errors
+
+A rejected promise carries a string `code` and a `message`. These codes mean the same on iOS and Android:
+
+| `code` | When |
+|---|---|
+| `"400"`, `"404"`, `"429"`, … | TDLib answered the request with an `error` object. `code` is TDLib's numeric error code as a string and `message` is TDLib's error text (for example `PHONE_CODE_INVALID`). |
+| `CLIENT_NOT_INITIALIZED` | There is no TDLib client: `startTdLib` (or `td_json_client_create`) has not run yet, or `logout`/`destroy` closed the client. The message is `TDLib client is not initialized`. |
+| `INVALID_INPUT` | A required argument is missing, `null`, empty or of the wrong type. Nothing is sent to TDLib. |
+| `MODULE_INVALIDATED` | The React Native runtime is reloading or tearing the module down. |
+
+A TDLib error never resolves as success, so a resolved `raw` never holds `"@type":"error"`.
+
+Some codes come from one platform only, or from one method:
+
+| `code` | Platform | When |
+|---|---|---|
+| `CLIENT_CLOSED` | iOS | The client closed (after `logout`, `destroy` or a failed `startTdLib`) while the request was still waiting for TDLib. Any pending request can get it. On Android TDLib answers such requests itself, so they reject with a numeric TDLib code. |
+| `TDLIB_TIMEOUT` | iOS | TDLib did not answer within 60 s. Any wrapped method except `downloadFile` and `downloadFileByRemoteId` can get it. Android has no general timeout. |
+| `GET_CHATS_TIMEOUT`, `SEARCHCHATS_TIMEOUT` | Android | `getChats` / `searchChats` did not get the details of every chat within 10 s. |
+| `RECEIVE_LOOP_ACTIVE`, `RECEIVE_ERROR` | both | `td_json_client_receive`, see [Low-level JSON client](#low-level-json-client). |
+| `*_EXCEPTION`, `*_ERROR` and similar | both | An unexpected native exception or a JSON conversion failure. The names differ between platforms; treat them as internal errors. |
+
+```js
+try {
+  await TdLib.verifyPhoneNumber(code);
+} catch (e) {
+  if (e.code === '400' && e.message === 'PHONE_CODE_INVALID') {
+    // ask for the code again
+  }
+}
+```
+
 ## Authorization
 
 | Method | Signature | Returns |
 |---|---|---|
-| `startTdLib` | `(params: TdLibParameters)` | `Promise<string>` — idempotent; safe to call repeatedly. |
+| `startTdLib` | `(params: TdLibParameters)` | `Promise<string>` — resolves `"TDLib already started"` when a client is running and TDLib accepted its parameters. If an earlier call failed, that client is discarded and this call starts a new one. During `logout`/`destroy` it waits for the old client to close, then starts a new one. |
 | `login` | `(details: UserDetails)` | `Promise<string>` — submits phone number. |
 | `verifyPhoneNumber` | `(code: string)` | `Promise<string>` |
 | `verifyPassword` | `(password: string)` | `Promise<string>` |
 | `getAuthorizationState` | `()` | `Promise<string>` — JSON `{@type: "authorizationState..."}`. |
 | `getProfile` | `()` | `Promise<string>` — JSON of current `user`. |
-| `logout` | `()` | `Promise<string>` — auto-resets native client so next `startTdLib` starts fresh. |
+| `logout` | `()` | `Promise<string>` — TDLib then closes the native client; a `startTdLib` called meanwhile waits for the close and starts a fresh client. |
 | `destroy` | `()` | `Promise<string>` — deletes **all** local TDLib data. |
 
 ```ts
@@ -60,7 +93,7 @@ interface UserDetails {
 | `getChatHistory` | `(chatId, fromMessageId, limit, offset)` | `Promise<Array<{raw_json: string}>>` |
 | `getMessagesCompat` | `(chatId, messageIds)` | `Promise<string>` — bulk fetch. |
 | `viewMessages` | `(chatId, messageIds, forceRead)` | `Promise<string>` — marks messages as read using `messageSourceChatHistory`. |
-| `getChatMessagePosition` | `(chatId, messageId, threadId)` | `Promise<{raw: string, count?: number}>` |
+| `getChatMessagePosition` | `(chatId, messageId, threadId)` | `Promise<{raw: string, count?: number}>` — **currently always rejects** with TDLib error `400`: it sends `searchMessagesFilterEmpty`, which TDLib does not accept for this function. A later release adds a filter argument. |
 | `getMessageThread` | `(chatId, messageId)` | `Promise<TdRawResult>` |
 | `getMessageThreadHistory` | `(chatId, threadId, fromMessageId, offset, limit)` | `Promise<TdRawResult>` |
 | `deleteMessages` | `(chatId, messageIds, revoke?)` | `Promise<boolean>` — deletes one or more messages; `revoke` defaults to `true` (delete for everyone when TDLib allows it). |
@@ -102,7 +135,7 @@ no position lookup for channel comments; page through
 | Method | Signature | Returns |
 |---|---|---|
 | `getUserProfile` | `(userId)` | `Promise<string>` |
-| `getUserFull` | `(userId)` | `Promise<string>` |
+| `getUserFull` | `(userId)` | `Promise<string>` — JSON of TDLib `userFullInfo` (bio, personal photo, block state, …). Use `getUserProfile` for the `user` object. |
 | `getUserProfilePhotos` | `(userId, offset, limit)` | `Promise<string>` |
 | `getUsersCompat` | `(userIds: number[])` | `Promise<string>` — bulk. |
 
@@ -110,8 +143,8 @@ no position lookup for channel comments; page through
 
 | Method | Signature | Returns |
 |---|---|---|
-| `downloadFile` | `(fileId)` | `Promise<TdRawResult>` — **synchronous**; waits for the whole file. For UI avatars/previews prefer fire-and-forget via `td_json_client_send` — see the [Cookbook](./cookbook.md#downloading-files-fire-and-forget). |
-| `downloadFileByRemoteId` | `(remoteId)` | `Promise<TdRawResult>` |
+| `downloadFile` | `(fileId)` | `Promise<TdRawResult>` — **synchronous**; waits for the whole file, with no timeout. For UI avatars/previews prefer fire-and-forget via `td_json_client_send` — see the [Cookbook](./cookbook.md#downloading-files-fire-and-forget). |
+| `downloadFileByRemoteId` | `(remoteId)` | `Promise<TdRawResult>` — synchronous like `downloadFile`, with no timeout. |
 | `cancelDownloadFile` | `(fileId, onlyIfPending)` | `Promise<TdRawResult>` |
 | `cancelDownloadByRemoteId` | `(remoteId, onlyIfPending)` | `Promise<TdCancelDownloadByRemoteIdResult>` |
 | `getFile` | `(fileId)` | `Promise<TdRawResult>` |
@@ -120,7 +153,7 @@ no position lookup for channel comments; page through
 
 | Method | Signature | Returns |
 |---|---|---|
-| `getOption` | `(name: string)` | `Promise<string \| null>` — value is coerced to string (`null` for empty). |
+| `getOption` | `(name: string)` | `Promise<string \| null>` — value is coerced to string: booleans as `"true"`/`"false"`, integers as decimal digits, `null` for empty. |
 | `setOption` | `(name: string, value: SetOptionValue)` | `Promise<string>` |
 
 ```ts
@@ -144,16 +177,16 @@ Escape hatch for TDLib functions not yet wrapped with a dedicated method (`regis
 
 | Method | Signature | Notes |
 |---|---|---|
-| `td_json_client_create` | `()` | Creates a client. `startTdLib` does this for you. |
-| `td_json_client_execute` | `(request)` | Synchronous, doesn't require auth (e.g. `getTextEntities`). |
-| `td_json_client_send` | `(request)` | **Fire-and-forget.** Response, if any, arrives via `tdlib-update`. |
-| `td_json_client_receive` | `()` | Blocking receive — only usable when the high-level API is **not** running. |
+| `td_json_client_create` | `()` | Creates a client without sending parameters (low-level mode). `startTdLib` creates its own client; don't mix the two. |
+| `td_json_client_execute` | `(request)` | Synchronous. Works before login, but needs a client (`startTdLib` or `td_json_client_create`), else rejects `CLIENT_NOT_INITIALIZED`. Rejects with the TDLib code and message when TDLib returns an error. |
+| `td_json_client_send` | `(request)` | **Fire-and-forget.** Resolves `"Request sent successfully"` once the request is queued. With `startTdLib` running, TDLib's answer to the request is not delivered; only the updates it causes arrive on `tdlib-update`. |
+| `td_json_client_receive` | `()` | Low-level mode only: returns the next response or update from a client made with `td_json_client_create`, waiting up to 10 s (rejects `RECEIVE_ERROR` when nothing came). Rejects with `RECEIVE_LOOP_ACTIVE` while `startTdLib` is running. |
 
 ## Text helpers
 
 | Method | Signature | Returns |
 |---|---|---|
-| `getTextEntities` | `(text: string)` | `Promise<string>` — parses Telegram entities like mentions, hashtags, bot commands, and URLs from plain text. |
+| `getTextEntities` | `(text: string)` | `Promise<string>` — parses Telegram entities like mentions, hashtags, bot commands, and URLs from plain text. Works before `startTdLib`. Rejects with the TDLib code and message on a TDLib error. |
 
 ## Result types
 

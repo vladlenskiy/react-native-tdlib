@@ -35,7 +35,7 @@ await TdLib.startTdLib({
 });
 ```
 
-`startTdLib` is idempotent — safe to call multiple times. TDLib persists state between launches, so a returning user will not be asked to log in again.
+Calling `startTdLib` again while the client is running resolves `"TDLib already started"` and changes nothing. If an earlier call failed, the next one starts a new client, and a call made during `logout` waits for the old client to close first. TDLib persists state between launches, so a returning user will not be asked to log in again.
 
 ## 4. Subscribe to updates
 
