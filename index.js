@@ -12,6 +12,24 @@ if (!TdLibModule) {
   );
 }
 
+const FILTER_PREFIX = "searchMessagesFilter";
+
+// Accepts "searchMessagesFilterPhotoAndVideo" or the short "photoAndVideo".
+// A missing filter becomes "", which native rejects with INVALID_INPUT.
+function normalizeMessageFilter(filter) {
+  if (typeof filter !== "string" || filter === "") return "";
+  if (filter.startsWith(FILTER_PREFIX)) return filter;
+  return FILTER_PREFIX + filter.charAt(0).toUpperCase() + filter.slice(1);
+}
+
+// Codegen throws synchronously on Android when a ReadableMap argument is not a
+// plain object. Pass null instead, which native rejects with INVALID_INPUT.
+function normalizeRequest(request) {
+  return request !== null && typeof request === "object" && !Array.isArray(request)
+    ? request
+    : null;
+}
+
 export default {
   // Base API
   td_json_client_create: TdLibModule.td_json_client_create,
@@ -19,6 +37,7 @@ export default {
   td_json_client_send: TdLibModule.td_json_client_send,
   td_json_client_receive: TdLibModule.td_json_client_receive,
   getTextEntities: TdLibModule.getTextEntities,
+  invoke: (request) => TdLibModule.invoke(normalizeRequest(request)),
 
   // Auth
   startTdLib: TdLibModule.startTdLib,
@@ -51,7 +70,13 @@ export default {
     TdLibModule.sendMessage(chatId, text, replyToMessageId ?? 0),
   getMessagesCompat: TdLibModule.getMessagesCompat,
   viewMessages: TdLibModule.viewMessages,
-  getChatMessagePosition: TdLibModule.getChatMessagePosition,
+  getChatMessagePosition: (chatId, messageId, threadId, filter) =>
+    TdLibModule.getChatMessagePosition(
+      chatId,
+      messageId,
+      threadId,
+      normalizeMessageFilter(filter),
+    ),
   getMessageThread: TdLibModule.getMessageThread,
   getMessageThreadHistory: TdLibModule.getMessageThreadHistory,
   deleteMessages: (chatId, messageIds, revoke = true) =>

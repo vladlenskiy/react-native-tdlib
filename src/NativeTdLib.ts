@@ -9,6 +9,7 @@ export interface Spec extends TurboModule {
   td_json_client_send(request: UnsafeObject): Promise<UnsafeObject>;
   td_json_client_receive(): Promise<UnsafeObject>;
   getTextEntities(text: string): Promise<UnsafeObject>;
+  invoke(request: UnsafeObject): Promise<UnsafeObject>;
 
   // Auth
   startTdLib(parameters: UnsafeObject): Promise<UnsafeObject>;
@@ -60,6 +61,7 @@ export interface Spec extends TurboModule {
     chatId: number,
     messageId: number,
     threadId: number,
+    filter: string,
   ): Promise<UnsafeObject>;
   getMessageThread(chatId: number, messageId: number): Promise<UnsafeObject>;
   getMessageThreadHistory(

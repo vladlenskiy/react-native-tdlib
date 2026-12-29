@@ -5,6 +5,7 @@ const mockMethods = {
   td_json_client_send: jest.fn(),
   td_json_client_receive: jest.fn(),
   getTextEntities: jest.fn(),
+  invoke: jest.fn(),
   startTdLib: jest.fn(),
   login: jest.fn(),
   verifyPhoneNumber: jest.fn(),
@@ -87,8 +88,8 @@ describe('react-native-tdlib', () => {
   });
 
   describe('method count', () => {
-    it('exports exactly 54 methods', () => {
-      expect(Object.keys(TdLib)).toHaveLength(54);
+    it('exports exactly 55 methods', () => {
+      expect(Object.keys(TdLib)).toHaveLength(55);
     });
   });
 
@@ -118,6 +119,26 @@ describe('react-native-tdlib', () => {
     it('delegates getTextEntities to native module', () => {
       TdLib.getTextEntities('@telegram #test');
       expect(mockMethods.getTextEntities).toHaveBeenCalledWith('@telegram #test');
+    });
+
+    it('delegates invoke with the request object', () => {
+      const request = { '@type': 'getChatFolder', chat_folder_id: 1 };
+      TdLib.invoke(request);
+      expect(mockMethods.invoke).toHaveBeenCalledWith(request);
+    });
+
+    it('passes null to native invoke when the request is not a plain object', () => {
+      for (const request of ['getMe', 42, true, [], undefined, null, () => {}]) {
+        TdLib.invoke(request);
+        expect(mockMethods.invoke).toHaveBeenLastCalledWith(null);
+      }
+    });
+
+    it('returns the native invoke promise', async () => {
+      mockMethods.invoke.mockResolvedValueOnce('{"@type":"optionValueString","value":"1.8.71"}');
+      await expect(TdLib.invoke({ '@type': 'getOption', name: 'version' })).resolves.toBe(
+        '{"@type":"optionValueString","value":"1.8.71"}',
+      );
     });
   });
 
@@ -178,6 +199,42 @@ describe('react-native-tdlib', () => {
     it('delegates deleteMessages with explicit revoke flag', () => {
       TdLib.deleteMessages(12345, [111], false);
       expect(mockMethods.deleteMessages).toHaveBeenCalledWith(12345, [111], false);
+    });
+
+    it('passes a full getChatMessagePosition filter name through', () => {
+      TdLib.getChatMessagePosition(12345, 678, 0, 'searchMessagesFilterPhotoAndVideo');
+      expect(mockMethods.getChatMessagePosition).toHaveBeenLastCalledWith(
+        12345,
+        678,
+        0,
+        'searchMessagesFilterPhotoAndVideo',
+      );
+    });
+
+    it('adds the searchMessagesFilter prefix to a short filter name', () => {
+      TdLib.getChatMessagePosition(12345, 678, 7, 'photoAndVideo');
+      expect(mockMethods.getChatMessagePosition).toHaveBeenLastCalledWith(
+        12345,
+        678,
+        7,
+        'searchMessagesFilterPhotoAndVideo',
+      );
+      TdLib.getChatMessagePosition(12345, 678, 0, 'url');
+      expect(mockMethods.getChatMessagePosition).toHaveBeenLastCalledWith(
+        12345,
+        678,
+        0,
+        'searchMessagesFilterUrl',
+      );
+    });
+
+    it('passes an empty getChatMessagePosition filter when none is given', () => {
+      TdLib.getChatMessagePosition(12345, 678, 0);
+      expect(mockMethods.getChatMessagePosition).toHaveBeenLastCalledWith(12345, 678, 0, '');
+      TdLib.getChatMessagePosition(12345, 678, 0, null);
+      expect(mockMethods.getChatMessagePosition).toHaveBeenLastCalledWith(12345, 678, 0, '');
+      TdLib.getChatMessagePosition(12345, 678, 0, '');
+      expect(mockMethods.getChatMessagePosition).toHaveBeenLastCalledWith(12345, 678, 0, '');
     });
 
     it('delegates addChannelComment with replyToMessageId defaulting to 0', () => {
