@@ -105,8 +105,10 @@ Conventional Commits in English. Examples:
 
 - No emojis in source files unless the existing file already uses them.
 - No redundant comments explaining what a line does.
-- Match the error-code pattern of neighboring code: `FEATURE_ERROR`,
-  `FEATURE_FAILED`, `CLIENT_NOT_INITIALIZED`.
+- Follow the error contract in docs/api-reference.md#errors: reject a TDLib
+  error with its numeric code as a string and its message; use
+  `CLIENT_NOT_INITIALIZED` when there is no client and `INVALID_INPUT` for a
+  missing or wrong argument, the same on iOS and Android.
 
 ## PR description requirement
 

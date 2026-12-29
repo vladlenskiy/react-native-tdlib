@@ -198,7 +198,7 @@ export function Features() {
                 <span className="font-mono text-foreground">setProfilePhoto</span>,
                 whatever TDLib adds next — is reachable via{" "}
                 <span className="font-mono text-foreground">td_json_client_send</span>.
-                Fire-and-forget; the response lands on the same update stream.
+                Fire-and-forget: updates arrive on the event stream, the reply itself is not returned.
               </>
             }
             code={ESCAPE_CODE}
