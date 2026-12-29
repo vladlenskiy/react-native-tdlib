@@ -1,5 +1,23 @@
 # Changelog
 
+## [3.1.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v3.0.0...v3.1.0) (2026-12-29)
+
+### Features
+
+* add 14 typed methods for media, editing, forwarding, pinning, chat actions, search and forum topics ([116f184](https://github.com/vladlenskiy/react-native-tdlib/commit/116f1845876b35bfbc223991006293391bf75f37))
+* add invoke(request) and a filter argument to getChatMessagePosition ([461c0d9](https://github.com/vladlenskiy/react-native-tdlib/commit/461c0d9b149a90bf436ef9cffb21948f9adbedf2))
+* **android:** add invoke and harden the TDLib JSON converter ([0885c29](https://github.com/vladlenskiy/react-native-tdlib/commit/0885c29b3c9fdfd37fcd7a9f2afc6c5679a4e123))
+* **android:** add media sending, edit, forward, pin, chat actions, search and forum topics ([03daf03](https://github.com/vladlenskiy/react-native-tdlib/commit/03daf03e251bd312b5fccf527951e49568d03267))
+* **ios:** add invoke and a filter for getChatMessagePosition ([7d2771b](https://github.com/vladlenskiy/react-native-tdlib/commit/7d2771ba444c2bbc5e0b469a339355c121a1447f))
+* **ios:** add media sending, edit, forward, pin, chat actions, search and forum topics ([27091fe](https://github.com/vladlenskiy/react-native-tdlib/commit/27091fed8c94750d1746ad154a97e27187ffca1c))
+
+### Bug Fixes
+
+* **android:** let td_json_client_receive drain a closed client ([a7cb135](https://github.com/vladlenskiy/react-native-tdlib/commit/a7cb135b8f35607180bf66653659000c09d267b8))
+* **android:** reject TDLib errors and fix wrong requests ([ca438b6](https://github.com/vladlenskiy/react-native-tdlib/commit/ca438b696f2f3e1087c29dba865b9e78bc69e91f))
+* **android:** ship consumer ProGuard rules for TDLib ([13a5538](https://github.com/vladlenskiy/react-native-tdlib/commit/13a553882edc83a977003f8eed62bb2faeb4fe21))
+* **ios:** guard arguments, retry startTdLib and keep closing updates ([47ec705](https://github.com/vladlenskiy/react-native-tdlib/commit/47ec7056d8c9b9d3b01f63934c07cf7a6f4418a0))
+
 ## [3.0.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v2.5.0...v3.0.0) (2026-12-18)
 
 ### ⚠ BREAKING CHANGES
