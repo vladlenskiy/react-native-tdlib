@@ -25,6 +25,7 @@
     "CHANGELOG.md",
     "docs/",
     "android/build.gradle",
+    "android/proguard-rules.pro",
     "android/src/",
     "ios/TdLibModule.h",
     "ios/TdLibModule.mm",
