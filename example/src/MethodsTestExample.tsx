@@ -33,6 +33,7 @@ interface TestResult {
 const safeMethods = [
   'td_json_client_execute',
   'getTextEntities',
+  'invoke',
   'getAuthorizationState',
   'getProfile',
   'getOption',
@@ -173,6 +174,8 @@ const MethodsTestExample: React.FC = () => {
   const discoveredRef = useRef<{
     chatId?: number;
     messageId?: number;
+    // A photo or video, for getChatMessagePosition with a media filter.
+    mediaMessageId?: number;
     userId?: number;
     fileId?: number;
   }>({});
@@ -259,6 +262,9 @@ const MethodsTestExample: React.FC = () => {
     await run('getTextEntities', () =>
       TdLib.getTextEntities('@telegram /test_command https://telegram.org #test'),
     );
+    await run('invoke', () =>
+      TdLib.invoke({'@type': 'getOption', name: 'version'}),
+    );
 
     // High-level basics
     await run('getAuthorizationState', () => TdLib.getAuthorizationState());
@@ -305,6 +311,12 @@ const MethodsTestExample: React.FC = () => {
             discoveredRef.current.messageId = first.id;
             setSampleMessageId(String(first.id));
           }
+          const media = hist
+            .map(h => JSON.parse(h.raw_json))
+            .find(m =>
+              ['messagePhoto', 'messageVideo'].includes(m.content?.['@type']),
+            );
+          discoveredRef.current.mediaMessageId = media?.id;
         }
         return `${hist.length} messages`;
       });
@@ -327,13 +339,20 @@ const MethodsTestExample: React.FC = () => {
         }
         return TdLib.getMessagesCompat(cid, [mid]);
       });
-      await run('getChatMessagePosition', async () => {
-        const mid = discoveredRef.current.messageId;
-        if (!mid) {
-          throw new Error('no discovered messageId');
-        }
-        return TdLib.getChatMessagePosition(cid, mid, 0);
-      });
+      const mediaId = discoveredRef.current.mediaMessageId;
+      await run(
+        'getChatMessagePosition',
+        () =>
+          TdLib.getChatMessagePosition(
+            cid,
+            mediaId ?? 0,
+            0,
+            'searchMessagesFilterPhotoAndVideo',
+          ),
+        mediaId
+          ? undefined
+          : {skipReason: 'no photo or video in the last 20 messages'},
+      );
       await run('getMessageThread', async () => {
         const mid = discoveredRef.current.messageId;
         if (!mid) {

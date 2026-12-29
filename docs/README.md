@@ -18,7 +18,7 @@ Full docs for [`react-native-tdlib`](https://github.com/vladlenskiy/react-native
 
 - **[API Reference](./api-reference.md)** — every exported method, grouped by purpose.
 - **[TypeScript types](../index.d.ts)** — the authoritative contract.
-- **[TDLib schema](https://core.telegram.org/tdlib/docs/td__api_8h.html)** — upstream TDLib API docs for anything you call via `td_json_client_send`.
+- **[TDLib schema](https://core.telegram.org/tdlib/docs/td__api_8h.html)** — upstream TDLib API docs for anything you call via `invoke`.
 
 ## External
 

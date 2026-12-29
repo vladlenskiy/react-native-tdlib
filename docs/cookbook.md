@@ -131,6 +131,8 @@ emitter.addListener('tdlib-update', e => {
 });
 ```
 
+To learn whether the download started, send the same request with `invoke` instead: it resolves at once with the `file` object (`synchronous: false` does not wait for the data) and rejects when TDLib refuses, for example for an unknown `file_id`. Progress still arrives as `updateFile`.
+
 ## Showing a photo bubble
 
 Inside a TDLib message object (`content['@type'] === 'messagePhoto'`):
@@ -192,14 +194,29 @@ const entities = JSON.parse(res).entities;
 
 ## Calling anything TDLib supports
 
-If a function isn't yet wrapped with a dedicated method, use `td_json_client_send`. It's fire-and-forget: TDLib's response to the request is not delivered, and only the updates the request causes arrive on the usual `tdlib-update` stream (here `updateChatTitle`):
+If a function isn't wrapped with a dedicated method, call it with `invoke`. It resolves with TDLib's result as a JSON string and rejects with TDLib's code and message when the request fails:
 
 ```ts
-TdLib.td_json_client_send({
+await TdLib.invoke({
   '@type': 'setChatTitle',
   chat_id: chatId,
   title: 'New title',
-});
+}); // '{"@type":"ok"}'
+
+const found = JSON.parse(
+  await TdLib.invoke({
+    '@type': 'searchChatMessages',
+    chat_id: chatId,
+    query: 'invoice',
+    from_message_id: 0,
+    offset: 0,
+    limit: 20,
+    filter: {'@type': 'searchMessagesFilterDocument'},
+  }),
+);
+console.log(found.total_count, found.messages.length);
 ```
 
-See the [TDLib API docs](https://core.telegram.org/tdlib/docs/td__api_8h.html) for the full list.
+The request uses TDLib JSON: `@type` names the function, fields are snake_case, nested objects carry their own `@type`. The library sets `@extra` itself, so leave it out. See the [TDLib API docs](https://core.telegram.org/tdlib/docs/td__api_8h.html) for the full list, and [Calling any TDLib function](./api-reference.md#calling-any-tdlib-function) for the details.
+
+`td_json_client_send` still exists for fire-and-forget calls: it resolves once the request is queued, and TDLib's answer (or error) is not delivered.
