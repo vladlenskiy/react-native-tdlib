@@ -7,32 +7,24 @@ import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.bridge.ReadableMap;
+import com.facebook.react.bridge.ReadableType;
 
 import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.bridge.WritableArray;
-import com.facebook.react.bridge.Arguments;
 import com.facebook.react.bridge.ReadableArray;
-
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.IOException;
-
-
-import android.util.Base64;
 
 import com.google.gson.Gson;
 
 import org.drinkless.tdlib.Client;
 import org.drinkless.tdlib.TdApi;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.Map;
 import java.util.HashMap;
 import org.json.JSONObject;
-import org.json.JSONException;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
 
 
@@ -40,13 +32,11 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 
 import android.media.MediaMetadataRetriever;
-import android.net.Uri;
 
 import androidx.annotation.NonNull;
 
@@ -60,16 +50,38 @@ public class TdLibModule extends NativeTdLibSpec {
     // TDLib lets only one client open a database directory. A JS reload creates
     // a new module instance while the old instance's client still holds
     // td.binlog. The old instance detaches its client and asks it to close in
-    // invalidate(); destroy() detaches its client the same way. A detached
-    // client stays in CLOSING until TDLib reports authorizationStateClosed, and
-    // new clients are created only once CLOSING is empty (or its wait times out).
+    // invalidate(); destroy() and a failed startTdLib detach their client the
+    // same way. A client that logs out or closes stays the current client but
+    // is registered as closing too. A closing client stays in CLOSING until
+    // TDLib reports authorizationStateClosed, and new clients are created only
+    // once CLOSING is empty (or its wait times out).
     private static final long CLOSE_TIMEOUT_SECONDS = 10;
     private static final Set<CountDownLatch> CLOSING = new HashSet<>();
     private static final ExecutorService CLOSE_WAITER = Executors.newSingleThreadExecutor();
 
+    // td_json_client_receive blocks for up to RECEIVE_TIMEOUT_SECONDS, so it
+    // waits here and not on the native modules thread. One thread keeps
+    // concurrent receives in call order, like iOS's receive lock.
+    private static final long RECEIVE_TIMEOUT_SECONDS = 10;
+    private static final ExecutorService RECEIVE_WAITER = Executors.newSingleThreadExecutor();
+
+    // State of one TDLib client. Its update handler touches only this object,
+    // so a detached client never feeds the next client's queue or start.
+    private static final class ClientState {
+        // Updates and td_json_client_send results, read by td_json_client_receive.
+        final LinkedBlockingQueue<String> received = new LinkedBlockingQueue<>();
+        // True once startTdLib owns the client: updates go to tdlib-update instead.
+        volatile boolean emitsUpdates;
+        // The fields below are guarded by clientLock.
+        boolean parametersSet;      // setTdlibParameters succeeded
+        boolean closing;            // logging out or closing; registered in CLOSING
+        List<Promise> startWaiters; // non-null while startTdLib sets parameters
+    }
+
     private final Object clientLock = new Object();
     private volatile Client client;          // written under clientLock
     private CountDownLatch clientClosed;     // guarded by clientLock; released when `client` closes
+    private ClientState clientState;         // guarded by clientLock; set together with `client`
     private volatile boolean invalidated;    // written under clientLock
 
     private final ReactApplicationContext reactContext;
@@ -102,20 +114,40 @@ public class TdLibModule extends NativeTdLibSpec {
                 instanceof TdApi.AuthorizationStateClosed;
     }
 
+    private static boolean isClosingUpdate(TdApi.Object object) {
+        if (!(object instanceof TdApi.UpdateAuthorizationState)) {
+            return false;
+        }
+        TdApi.AuthorizationState state = ((TdApi.UpdateAuthorizationState) object).authorizationState;
+        return state instanceof TdApi.AuthorizationStateLoggingOut
+            || state instanceof TdApi.AuthorizationStateClosing;
+    }
+
     // Creates the module's client. Call with clientLock held, after checking
-    // `invalidated`. `updates` sees every update; this wrapper adds the close
-    // bookkeeping.
-    private void createClientLocked(Client.ResultHandler updates) {
+    // `invalidated`. With `emitsUpdates` the updates go to tdlib-update (the
+    // startTdLib client); otherwise they queue up for td_json_client_receive.
+    private void createClientLocked(boolean emitsUpdates) {
         final CountDownLatch closed = new CountDownLatch(1);
+        final ClientState state = new ClientState();
+        state.emitsUpdates = emitsUpdates;
         final Client[] self = new Client[1];
         self[0] = Client.create(object -> {
-            updates.onResult(object);
+            if (state.emitsUpdates) {
+                emitUpdate(object);
+            } else {
+                state.received.offer(gson.toJson(object));
+            }
+            if (isClosingUpdate(object)) {
+                // Covers logOut, close and a session terminated elsewhere.
+                markClosing(state);
+            }
             if (isClosedUpdate(object)) {
                 synchronized (clientLock) {
                     // A logout closes the current client; a detached one is already gone.
                     if (client == self[0]) {
                         client = null;
                         clientClosed = null;
+                        clientState = null;
                     }
                 }
                 closed.countDown();
@@ -126,6 +158,23 @@ public class TdLibModule extends NativeTdLibSpec {
         }, null, null);
         client = self[0];
         clientClosed = closed;
+        clientState = state;
+    }
+
+    // Registers the current client as closing, so startTdLib waits for
+    // authorizationStateClosed and does not resolve "already started" on a
+    // client that is going away. It stays the current client until then, so
+    // calls still reach it, as on iOS.
+    private void markClosing(ClientState state) {
+        synchronized (clientLock) {
+            if (state == null || clientState != state || state.closing) {
+                return;
+            }
+            state.closing = true;
+            synchronized (CLOSING) {
+                CLOSING.add(clientClosed);
+            }
+        }
     }
 
     // Detaches the current client and registers it as closing. The caller
@@ -143,7 +192,16 @@ public class TdLibModule extends NativeTdLibSpec {
             }
             client = null;
             clientClosed = null;
+            clientState = null;
             return c;
+        }
+    }
+
+    // Detaches `c` only if it is still the current client, so a late callback
+    // of an old client never detaches a newer one.
+    private Client detachIfCurrent(Client c) {
+        synchronized (clientLock) {
+            return client == c ? detachClient() : null;
         }
     }
 
@@ -171,7 +229,7 @@ public class TdLibModule extends NativeTdLibSpec {
         }
     }
 
-    // Runs `action` once no detached client holds the database. When there is
+    // Runs `action` once no closing client holds the database. When there is
     // something to wait for, the wait runs on CLOSE_WAITER so other native
     // modules are not blocked.
     private static void whenDatabaseFree(Promise promise, Runnable action) {
@@ -195,6 +253,134 @@ public class TdLibModule extends NativeTdLibSpec {
         promise.reject("MODULE_INVALIDATED", "The React Native runtime that owns this module was reloaded or destroyed");
     }
 
+    // Sends a TDLib update to JS as tdlib-update.
+    private void emitUpdate(TdApi.Object object) {
+        // During a reload the runtime is torn down before invalidate()
+        // runs, so check both.
+        ReactApplicationContext context = getReactApplicationContext();
+        if (!invalidated && context.hasActiveReactInstance()) {
+            WritableMap map = Arguments.createMap();
+            String json = gson.toJson(object);
+
+            // Match iOS: TDLib-style camelCase type and raw=direct TDLib JSON
+            String simple = object.getClass().getSimpleName();
+            String type = simple.isEmpty()
+                ? simple
+                : Character.toLowerCase(simple.charAt(0)) + simple.substring(1);
+
+            map.putString("type", type);
+            map.putString("raw", json);
+
+            context
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
+                .emit("tdlib-update", map);
+        }
+    }
+
+    // ==================== Request helpers ====================
+    // Every TDLib error rejects with the TDLib code as a string and TDLib's
+    // message, the same as iOS.
+
+    private static boolean rejectIfError(TdApi.Object object, Promise promise) {
+        if (object instanceof TdApi.Error) {
+            TdApi.Error error = (TdApi.Error) object;
+            promise.reject(String.valueOf(error.code), error.message);
+            return true;
+        }
+        return false;
+    }
+
+    private static void rejectNoClient(Promise promise) {
+        promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+    }
+
+    private static void rejectInvalidInput(Promise promise, String message) {
+        promise.reject("INVALID_INPUT", message);
+    }
+
+    // Returns the client to use for the whole call, or rejects
+    // CLIENT_NOT_INITIALIZED and returns null. Callbacks send follow-up
+    // requests on this client: the field may change meanwhile, and a closed or
+    // detached client still answers (with an error), so the promise settles.
+    private Client requireClient(Promise promise) {
+        Client c = client;
+        if (c == null) {
+            rejectNoClient(promise);
+        }
+        return c;
+    }
+
+    // Sends `request` on `c`. A TDLib error rejects the promise and any other
+    // result goes to `onSuccess`. An exception thrown in `onSuccess` rejects
+    // too, so the promise always settles.
+    private static void sendRequest(Client c, TdApi.Function request, Promise promise, Client.ResultHandler onSuccess) {
+        c.send(request, object -> {
+            if (!rejectIfError(object, promise)) {
+                onSuccess.onResult(object);
+            }
+        }, e -> promise.reject("CALLBACK_EXCEPTION", e.getMessage()));
+    }
+
+    // {raw: <TDLib JSON>}, the shape of iOS sendTdLibRequestWithRawResult.
+    private WritableMap rawResult(TdApi.Object object) {
+        WritableMap result = Arguments.createMap();
+        result.putString("raw", gson.toJson(object));
+        return result;
+    }
+
+    private Client.ResultHandler resolveRaw(Promise promise) {
+        return object -> promise.resolve(rawResult(object));
+    }
+
+    private Client.ResultHandler resolveJson(Promise promise) {
+        return object -> promise.resolve(gson.toJson(object));
+    }
+
+    // Joins JSON objects into a JSON array, skipping missing entries.
+    private static String joinJsonArray(String[] items) {
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (String item : items) {
+            if (item != null) {
+                if (!first) sb.append(",");
+                sb.append(item);
+                first = false;
+            }
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    // Missing or "", as iOS TdLibNonEmptyString (whitespace counts as text).
+    private static boolean isEmpty(String s) {
+        return s == null || s.isEmpty();
+    }
+
+    // Reads a string or number argument as a string; null when it is missing
+    // or of another type.
+    private static String readString(ReadableMap map, String key) {
+        if (map == null || !map.hasKey(key) || map.isNull(key)) {
+            return null;
+        }
+        ReadableType type = map.getType(key);
+        if (type == ReadableType.String) {
+            return map.getString(key);
+        }
+        if (type == ReadableType.Number) {
+            double d = map.getDouble(key);
+            return d == Math.rint(d) ? String.valueOf((long) d) : String.valueOf(d);
+        }
+        return null;
+    }
+
+    private static long[] toLongArray(ReadableArray array) {
+        long[] ids = new long[array.size()];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = (long) array.getDouble(i);
+        }
+        return ids;
+    }
+
     // ==================== Base API ====================
     @Override
     @ReactMethod
@@ -210,7 +396,8 @@ public class TdLibModule extends NativeTdLibSpec {
                         promise.resolve("TDLib client already exists");
                         return;
                     }
-                    createClientLocked(object -> Log.d(TAG, "Global Update: " + gson.toJson(object)));
+                    // Updates queue up for td_json_client_receive.
+                    createClientLocked(false);
                 }
                 promise.resolve("TDLib client created");
             } catch (Exception e) {
@@ -224,7 +411,11 @@ public class TdLibModule extends NativeTdLibSpec {
     public void td_json_client_execute(ReadableMap request, Promise promise) {
         try {
             if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+                rejectNoClient(promise);
+                return;
+            }
+            if (request == null) {
+                rejectInvalidInput(promise, "request must be provided");
                 return;
             }
 
@@ -237,6 +428,8 @@ public class TdLibModule extends NativeTdLibSpec {
             } else {
                 promise.reject("EXECUTE_ERROR", "No response from TDLib");
             }
+        } catch (Client.ExecutionException e) {
+            promise.reject(String.valueOf(e.error.code), e.error.message);
         } catch (Exception e) {
             promise.reject("EXECUTE_EXCEPTION", e.getMessage());
         }
@@ -246,17 +439,39 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void td_json_client_send(ReadableMap request, Promise promise) {
         try {
-            if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+            Client c;
+            ClientState state;
+            synchronized (clientLock) {
+                c = client;
+                state = clientState;
+            }
+            if (c == null) {
+                rejectNoClient(promise);
+                return;
+            }
+            if (request == null) {
+                rejectInvalidInput(promise, "request must be provided");
                 return;
             }
 
             Map<String, Object> requestMap = request.toHashMap();
             TdApi.Function function = convertMapToFunction(requestMap);
 
-            // Fire-and-forget — matches iOS and C API semantics.
-            // Responses surface via the global update handler (tdlib-update event).
-            client.send(function, null, null);
+            // Fire-and-forget, as in the TDLib C API. On a td_json_client_create
+            // client the result goes to td_json_client_receive with the
+            // caller's @extra, as TDLib JSON returns it. A startTdLib client
+            // has no receive queue, so its results are dropped.
+            if (state.emitsUpdates) {
+                c.send(function, null, null);
+            } else {
+                final Object extra = requestMap.get("@extra");
+                c.send(function, object -> {
+                    // Once startTdLib adopts the client nothing reads the queue.
+                    if (!state.emitsUpdates) {
+                        state.received.offer(TdLibJson.toJsonWithExtra(object, extra));
+                    }
+                });
+            }
             promise.resolve("Request sent successfully");
         } catch (Exception e) {
             promise.reject("SEND_EXCEPTION", e.getMessage());
@@ -267,12 +482,19 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void getTextEntities(String text, Promise promise) {
         try {
-            TdApi.Object response = Client.execute(new TdApi.GetTextEntities(text != null ? text : ""));
+            // Empty text is valid here (no entities); only a missing value is not.
+            if (text == null) {
+                rejectInvalidInput(promise, "text must be a string");
+                return;
+            }
+            TdApi.Object response = Client.execute(new TdApi.GetTextEntities(text));
             if (response != null) {
                 promise.resolve(gson.toJson(response));
             } else {
                 promise.reject("GET_TEXT_ENTITIES_ERROR", "No response from TDLib");
             }
+        } catch (Client.ExecutionException e) {
+            promise.reject(String.valueOf(e.error.code), e.error.message);
         } catch (Exception e) {
             promise.reject("GET_TEXT_ENTITIES_EXCEPTION", e.getMessage());
         }
@@ -281,113 +503,194 @@ public class TdLibModule extends NativeTdLibSpec {
     @Override
     @ReactMethod
     public void td_json_client_receive(Promise promise) {
-        try {
+        final ClientState state;
+        synchronized (clientLock) {
             if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+                rejectNoClient(promise);
                 return;
             }
-
-            CountDownLatch latch = new CountDownLatch(1);
-            AtomicReference<TdApi.Object> responseRef = new AtomicReference<>();
-
-            client.send(null, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    responseRef.set(object);
-                    latch.countDown();
-                }
-            });
-
-            boolean awaitSuccess = latch.await(10, TimeUnit.SECONDS);
-            if (awaitSuccess && responseRef.get() != null) {
-                promise.resolve(gson.toJson(responseRef.get()));
-            } else {
-                promise.reject("RECEIVE_ERROR", "No response from TDLib");
-            }
-        } catch (Exception e) {
-            promise.reject("RECEIVE_EXCEPTION", e.getMessage());
+            state = clientState;
         }
+        if (state.emitsUpdates) {
+            promise.reject("RECEIVE_LOOP_ACTIVE",
+                "Cannot use td_json_client_receive while the high-level API (startTdLib) is active. "
+                + "Use NativeEventEmitter to listen for 'tdlib-update' events instead.");
+            return;
+        }
+
+        RECEIVE_WAITER.execute(() -> {
+            try {
+                String next = state.received.poll(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                if (next != null) {
+                    promise.resolve(next);
+                } else {
+                    promise.reject("RECEIVE_ERROR", "No response from TDLib");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                promise.reject("RECEIVE_EXCEPTION", "Interrupted while waiting for TDLib");
+            }
+        });
     }
-
-    // @ReactMethod
-    // public void td_json_client_receive(Promise promise) {
-    //     try {
-    //         TdApi.Object object = Client.receive(1.0); // منتظر دریافت تا 1 ثانیه
-    //         if (object != null) {
-    //             promise.resolve(gson.toJson(object));
-    //         } else {
-    //             promise.resolve(null); // دریافت نشده، اما خطا هم نیست
-    //         }
-    //     } catch (Exception e) {
-    //         promise.reject("RECEIVE_EXCEPTION", e.getMessage());
-    //     }
-    // }
-
-
 
     // ==================== High-Level API ====================
 
     @Override
     @ReactMethod
     public void startTdLib(ReadableMap parameters, Promise promise) {
-        if (client != null) {
-            promise.resolve("TDLib already started");
+        final TdApi.SetTdlibParameters request;
+        try {
+            // Built before any client exists, so bad input leaves nothing behind.
+            request = buildTdlibParameters(parameters);
+        } catch (IllegalArgumentException e) {
+            rejectInvalidInput(promise, e.getMessage());
+            return;
+        } catch (Exception e) {
+            promise.reject("TDLIB_PARAMS_EXCEPTION", e.getMessage());
             return;
         }
-        whenDatabaseFree(promise, () -> startTdLibNow(parameters, promise));
+        // Waits for a client that is logging out, closing or being destroyed.
+        whenDatabaseFree(promise, () -> startTdLibNow(request, promise));
     }
 
-    private void startTdLibNow(ReadableMap parameters, Promise promise) {
+    private void startTdLibNow(TdApi.SetTdlibParameters request, Promise promise) {
+        Client c = null;
+        ClientState state = null;
         try {
+            final boolean adopted;
             synchronized (clientLock) {
                 if (invalidated) {
                     rejectInvalidated(promise);
                     return;
                 }
-                if (client != null) {
-                    promise.resolve("TDLib already started");
-                    return;
+                if (client != null && clientState.closing) {
+                    boolean waiting;
+                    synchronized (CLOSING) {
+                        waiting = CLOSING.contains(clientClosed);
+                    }
+                    if (waiting) {
+                        // It started closing after this call checked CLOSING: wait for it.
+                        whenDatabaseFree(promise, () -> startTdLibNow(request, promise));
+                        return;
+                    }
+                    // The wait for it timed out. Give up on it, as a reload does,
+                    // and silence it so its late Closed update does not look
+                    // like the new session closing.
+                    clientState.emitsUpdates = false;
+                    client = null;
+                    clientClosed = null;
+                    clientState = null;
                 }
-                createClientLocked(object -> {
-                    // During a reload the runtime is torn down before invalidate()
-                    // runs, so check both.
-                    ReactApplicationContext context = getReactApplicationContext();
-                    if (!invalidated && context.hasActiveReactInstance()) {
-                        WritableMap map = Arguments.createMap();
-                        String json = gson.toJson(object);
-
-                        // Match iOS: TDLib-style camelCase type and raw=direct TDLib JSON
-                        String simple = object.getClass().getSimpleName();
-                        String type = simple.isEmpty()
-                            ? simple
-                            : Character.toLowerCase(simple.charAt(0)) + simple.substring(1);
-
-                        map.putString("type", type);
-                        map.putString("raw", json);
-
-                        context
-                            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter.class)
-                            .emit("tdlib-update", map);
+                if (client != null) {
+                    if (clientState.parametersSet) {
+                        promise.resolve("TDLib already started");
+                        return;
                     }
-
-                    if (object instanceof TdApi.UpdateMessageInteractionInfo) {
-                        TdApi.UpdateMessageInteractionInfo interaction =
-                                (TdApi.UpdateMessageInteractionInfo) object;
-                        Log.d("TDLib", "Interaction update for msg " + interaction.messageId);
+                    if (clientState.startWaiters != null) {
+                        // Another startTdLib is setting the parameters; share its result.
+                        clientState.startWaiters.add(promise);
+                        return;
                     }
-
-                    if (object instanceof TdApi.UpdateMessageReactions) {
-                        TdApi.UpdateMessageReactions reaction =
-                                (TdApi.UpdateMessageReactions) object;
-                        Log.d("TDLib", "Reactions update for msg " + reaction.messageId);
-                    }
-                });
+                    // A td_json_client_create client: startTdLib takes it over.
+                    adopted = true;
+                } else {
+                    adopted = false;
+                }
+                setLogVerbosity();
+                if (!adopted) {
+                    createClientLocked(true);
+                }
+                c = client;
+                state = clientState;
+                state.emitsUpdates = true;
+                // td_json_client_receive is closed to it from now on, so
+                // nothing would ever drain what is queued.
+                state.received.clear();
+                state.startWaiters = new ArrayList<>();
+                state.startWaiters.add(promise);
             }
 
-            Client.execute(new TdApi.SetLogVerbosityLevel(5));
-            setTdLibParameters(parameters, promise);
+            if (adopted) {
+                // The caller may have set the parameters through td_json_client_send.
+                final Client fc = c;
+                final ClientState fs = state;
+                fc.send(new TdApi.GetAuthorizationState(), object -> {
+                    if (object instanceof TdApi.AuthorizationStateWaitTdlibParameters) {
+                        sendTdlibParameters(fc, fs, request);
+                    } else if (object instanceof TdApi.Error) {
+                        TdApi.Error error = (TdApi.Error) object;
+                        failStart(fc, fs, String.valueOf(error.code), error.message);
+                    } else {
+                        // Parameters already set: same answer as a second startTdLib.
+                        finishStart(fs, "TDLib already started");
+                    }
+                }, e -> failStart(fc, fs, "TDLIB_START_ERROR", e.getMessage()));
+            } else {
+                sendTdlibParameters(c, state, request);
+            }
         } catch (Exception e) {
-            promise.reject("TDLIB_START_ERROR", e.getMessage());
+            if (state != null) {
+                failStart(c, state, "TDLIB_START_ERROR", e.getMessage());
+            } else {
+                promise.reject("TDLIB_START_ERROR", e.getMessage());
+            }
+        }
+    }
+
+    // TDLib logs nothing but fatal errors by default, as on iOS.
+    private static void setLogVerbosity() {
+        try {
+            Client.execute(new TdApi.SetLogVerbosityLevel(0));
+        } catch (Client.ExecutionException e) {
+            Log.w(TAG, "setLogVerbosityLevel failed: " + e.getMessage());
+        }
+    }
+
+    private void sendTdlibParameters(Client c, ClientState state, TdApi.SetTdlibParameters request) {
+        c.send(request, object -> {
+            if (object instanceof TdApi.Error) {
+                TdApi.Error error = (TdApi.Error) object;
+                failStart(c, state, String.valueOf(error.code), error.message);
+            } else {
+                finishStart(state, "TDLib parameters set successfully");
+            }
+        }, e -> failStart(c, state, "TDLIB_START_ERROR", e.getMessage()));
+    }
+
+    private void finishStart(ClientState state, String message) {
+        List<Promise> waiters;
+        synchronized (clientLock) {
+            state.parametersSet = true;
+            waiters = state.startWaiters;
+            state.startWaiters = null;
+        }
+        if (waiters != null) {
+            for (Promise p : waiters) {
+                p.resolve(message);
+            }
+        }
+    }
+
+    // Closes a client whose start failed, so the next startTdLib creates a
+    // fresh one and sends setTdlibParameters again. detachClient registers it
+    // as closing, so that start waits until it has closed.
+    private void failStart(Client c, ClientState state, String code, String message) {
+        List<Promise> waiters;
+        Client detached;
+        synchronized (clientLock) {
+            waiters = state.startWaiters;
+            state.startWaiters = null;
+            // Its closing updates mean nothing to the app.
+            state.emitsUpdates = false;
+            detached = c != null ? detachIfCurrent(c) : null;
+        }
+        if (detached != null) {
+            detached.send(new TdApi.Close(), ignored -> {});
+        }
+        if (waiters != null) {
+            for (Promise p : waiters) {
+                p.reject(code, message);
+            }
         }
     }
 
@@ -395,12 +698,10 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void getAuthorizationState(Promise promise) {
         try {
-            if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
-                return;
-            }
+            Client c = requireClient(promise);
+            if (c == null) return;
 
-            client.send(new TdApi.GetAuthorizationState(), object -> {
+            sendRequest(c, new TdApi.GetAuthorizationState(), promise, object -> {
                 if (object instanceof TdApi.AuthorizationState) {
                     try {
                         Map<String, Object> responseMap = new HashMap<>();
@@ -412,9 +713,6 @@ public class TdLibModule extends NativeTdLibSpec {
                     } catch (Exception e) {
                         promise.reject("JSON_CONVERT_ERROR", "Error converting object to JSON: " + e.getMessage());
                     }
-                } else if (object instanceof TdApi.Error) {
-                    TdApi.Error error = (TdApi.Error) object;
-                    promise.reject("AUTH_STATE_ERROR", error.message);
                 } else {
                     promise.reject("AUTH_STATE_UNEXPECTED_RESPONSE", "Unexpected response from TDLib.");
                 }
@@ -428,20 +726,20 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void login(ReadableMap userDetails, Promise promise) {
         try {
-            TdApi.SetAuthenticationPhoneNumber authPhoneNumber = new TdApi.SetAuthenticationPhoneNumber();
-            authPhoneNumber.phoneNumber = userDetails.getString("countrycode") + userDetails.getString("phoneNumber");
+            Client c = requireClient(promise);
+            if (c == null) return;
 
-            client.send(authPhoneNumber, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.Ok) {
-                        promise.resolve("Phone number set successfully");
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("LOGIN_ERROR", error.message);
-                    }
-                }
-            });
+            String countryCode = readString(userDetails, "countrycode");
+            String phoneNumber = readString(userDetails, "phoneNumber");
+            if (countryCode == null || phoneNumber == null) {
+                rejectInvalidInput(promise, "Both countrycode and phoneNumber must be provided");
+                return;
+            }
+
+            TdApi.SetAuthenticationPhoneNumber authPhoneNumber = new TdApi.SetAuthenticationPhoneNumber();
+            authPhoneNumber.phoneNumber = countryCode + phoneNumber;
+
+            sendRequest(c, authPhoneNumber, promise, object -> promise.resolve("Phone number set successfully"));
         } catch (Exception e) {
             promise.reject("LOGIN_EXCEPTION", e.getMessage());
         }
@@ -451,20 +749,17 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void verifyPhoneNumber(String code, Promise promise) {
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(code)) {
+                rejectInvalidInput(promise, "otp must be provided");
+                return;
+            }
+
             TdApi.CheckAuthenticationCode checkCode = new TdApi.CheckAuthenticationCode();
             checkCode.code = code;
 
-            client.send(checkCode, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.Ok) {
-                        promise.resolve("Verification successful");
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("VERIFY_PHONE_NUMBER_ERROR", error.message);
-                    }
-                }
-            });
+            sendRequest(c, checkCode, promise, object -> promise.resolve("Verification successful"));
         } catch (Exception e) {
             promise.reject("VERIFY_PHONE_EXCEPTION", e.getMessage());
         }
@@ -474,20 +769,17 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void verifyPassword(String password, Promise promise) {
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (password == null || password.isEmpty()) {
+                rejectInvalidInput(promise, "password must be provided");
+                return;
+            }
+
             TdApi.CheckAuthenticationPassword checkPassword = new TdApi.CheckAuthenticationPassword();
             checkPassword.password = password;
 
-            client.send(checkPassword, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.Ok) {
-                        promise.resolve("Password verification successful");
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("PASSWORD_ERROR", error.message);
-                    }
-                }
-            });
+            sendRequest(c, checkPassword, promise, object -> promise.resolve("Password verification successful"));
         } catch (Exception e) {
             promise.reject("PASSWORD_EXCEPTION", e.getMessage());
         }
@@ -497,21 +789,22 @@ public class TdLibModule extends NativeTdLibSpec {
     @ReactMethod
     public void logout(Promise promise) {
         try {
-            Client c = client;
+            Client c;
+            ClientState state;
+            synchronized (clientLock) {
+                c = client;
+                state = clientState;
+            }
             if (c == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+                rejectNoClient(promise);
                 return;
             }
-            c.send(new TdApi.LogOut(), new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.Ok) {
-                        promise.resolve("Logout successful");
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("LOGOUT_ERROR", error.message);
-                    }
-                }
+            sendRequest(c, new TdApi.LogOut(), promise, object -> {
+                // TDLib closes the client after logging out. The loggingOut
+                // update normally marks it already; this covers the rest, so
+                // the next startTdLib waits for authorizationStateClosed.
+                markClosing(state);
+                promise.resolve("Logout successful");
             });
         } catch (Exception e) {
             promise.reject("LOGOUT_EXCEPTION", e.getMessage());
@@ -522,26 +815,18 @@ public class TdLibModule extends NativeTdLibSpec {
 @ReactMethod
 public void destroy(Promise promise) {
     try {
-        if (client == null) {
-            promise.reject("CLIENT_NULL", "Client is not initialized or already destroyed");
-            return;
-        }
+        Client c = requireClient(promise);
+        if (c == null) return;
 
         // Send TDLib Destroy request — destroys all local data without proper logout
-        client.send(new TdApi.Destroy(), new Client.ResultHandler() {
-            @Override
-            public void onResult(TdApi.Object object) {
-                if (object instanceof TdApi.Ok) {
-                    // TDLib is closing the client: detach it so the next
-                    // startTdLib waits for authorizationStateClosed.
-                    detachClient();
-                    promise.resolve("TDLib destroyed and local client reference cleared");
-                } else if (object instanceof TdApi.Error) {
-                    TdApi.Error error = (TdApi.Error) object;
-                    promise.reject("DESTROY_ERROR", error.message);
-                } else {
-                    promise.reject("DESTROY_UNKNOWN", "Unknown response from TDLib");
-                }
+        sendRequest(c, new TdApi.Destroy(), promise, object -> {
+            if (object instanceof TdApi.Ok) {
+                // TDLib is closing the client: detach it so the next
+                // startTdLib waits for authorizationStateClosed.
+                detachIfCurrent(c);
+                promise.resolve("TDLib destroyed and local client reference cleared");
+            } else {
+                promise.reject("DESTROY_UNKNOWN", "Unknown response from TDLib");
             }
         });
     } catch (Exception e) {
@@ -555,21 +840,17 @@ public void destroy(Promise promise) {
     @ReactMethod
     public void createPrivateChat(double userId, Promise promise) {
         try {
-            TdApi.CreatePrivateChat request = new TdApi.CreatePrivateChat((long) userId, false); 
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            TdApi.CreatePrivateChat request = new TdApi.CreatePrivateChat((long) userId, false);
             // 'false' here means don't force creation if it already exists.
-            
-            client.send(request, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.Chat) {
-                        // use class-level gson (TdLibJson.GSON)
-                        promise.resolve(gson.toJson(object));
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("CREATE_PRIVATE_CHAT_ERROR", error.message);
-                    } else {
-                        promise.reject("CREATE_PRIVATE_CHAT_UNKNOWN", "Unknown response type");
-                    }
+
+            sendRequest(c, request, promise, object -> {
+                if (object instanceof TdApi.Chat) {
+                    promise.resolve(gson.toJson(object));
+                } else {
+                    promise.reject("CREATE_PRIVATE_CHAT_UNKNOWN", "Unknown response type");
                 }
             });
         } catch (Exception e) {
@@ -582,18 +863,10 @@ public void destroy(Promise promise) {
     @ReactMethod
     public void getProfile(Promise promise) {
         try {
-            TdApi.GetMe request = new TdApi.GetMe();
-            client.send(request, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.User) {
-                        promise.resolve(gson.toJson(object));
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("GET_PROFILE_ERROR", error.message);
-                    }
-                }
-            });
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.GetMe(), promise, resolveJson(promise));
         } catch (Exception e) {
             promise.reject("GET_PROFILE_EXCEPTION", e.getMessage());
         }
@@ -603,101 +876,28 @@ public void destroy(Promise promise) {
     @ReactMethod
     public void getUserProfile(double userId, Promise promise) {
         try {
-            TdApi.GetUser request = new TdApi.GetUser((long) userId);
-            client.send(request, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.User) {
-                        promise.resolve(gson.toJson(object));
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("GET_USER_PROFILE_ERROR", error.message);
-                    }
-                }
-            });
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.GetUser((long) userId), promise, resolveJson(promise));
         } catch (Exception e) {
             promise.reject("GET_USER_PROFILE_EXCEPTION", e.getMessage());
         }
     }
 
-@Override
-@ReactMethod
-public void getUserFull(double userId, Promise promise) {
-    try {
-        if (client == null) {
-            promise.reject("GET_USER_FULL_NO_CLIENT", "TDLib client is null");
-            return;
-        }
-
-        long uid = (long) userId;
-
-        // Use AtomicBoolean so it can be mutated and read inside inner class
-        final java.util.concurrent.atomic.AtomicBoolean usingGetUserFull = new java.util.concurrent.atomic.AtomicBoolean(false);
-
-        Object request = null;
-
+    @Override
+    @ReactMethod
+    public void getUserFull(double userId, Promise promise) {
         try {
-            Class<?> getUserFullClass = Class.forName("org.drinkless.tdlib.TdApi$GetUserFull");
-            java.lang.reflect.Constructor<?> ctor = getUserFullClass.getConstructor(long.class);
-            request = ctor.newInstance(uid);
-            usingGetUserFull.set(true);
-        } catch (ClassNotFoundException cnfe) {
-            // GetUserFull not available -> fallback
-            usingGetUserFull.set(false);
-        } catch (NoSuchMethodException | IllegalAccessException | InstantiationException | java.lang.reflect.InvocationTargetException ex) {
-            usingGetUserFull.set(false);
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            // Resolves the userFullInfo JSON, as iOS does.
+            sendRequest(c, new TdApi.GetUserFullInfo((long) userId), promise, resolveJson(promise));
+        } catch (Exception e) {
+            promise.reject("GET_USER_FULL_EXCEPTION", e.getMessage());
         }
-
-        if (!usingGetUserFull.get()) {
-            request = new org.drinkless.tdlib.TdApi.GetUser(uid);
-        }
-
-        org.drinkless.tdlib.TdApi.Function functionRequest;
-        try {
-            functionRequest = (org.drinkless.tdlib.TdApi.Function) request;
-        } catch (ClassCastException cce) {
-            promise.reject("GET_USER_FULL_CAST_ERROR", "Could not cast request to TdApi.Function: " + cce.getMessage());
-            return;
-        }
-
-        client.send(functionRequest, new org.drinkless.tdlib.Client.ResultHandler() {
-            @Override
-            public void onResult(org.drinkless.tdlib.TdApi.Object object) {
-                try {
-                    if (object == null) {
-                        promise.reject("GET_USER_FULL_NULL_RESPONSE", "null");
-                        return;
-                    }
-
-                    String className = object.getClass().getSimpleName();
-
-                    if (usingGetUserFull.get() && ("UserFull".equals(className) || className.endsWith("UserFull"))) {
-                        promise.resolve(gson.toJson(object));
-                        return;
-                    }
-
-                    if ("User".equals(className) || className.endsWith("User")) {
-                        promise.resolve(gson.toJson(object));
-                        return;
-                    }
-
-                    if (object instanceof org.drinkless.tdlib.TdApi.Error) {
-                        org.drinkless.tdlib.TdApi.Error error = (org.drinkless.tdlib.TdApi.Error) object;
-                        promise.reject("GET_USER_FULL_ERROR_" + error.code, error.message);
-                        return;
-                    }
-
-                    // Unknown type — return serialized object
-                    promise.resolve(gson.toJson(object));
-                } catch (Exception ex) {
-                    promise.reject("GET_USER_FULL_ONRESULT_EXCEPTION", ex.getMessage());
-                }
-            }
-        });
-    } catch (Exception e) {
-        promise.reject("GET_USER_FULL_EXCEPTION", e.getMessage());
     }
-}
 
     @Override
     @ReactMethod
@@ -705,19 +905,11 @@ public void getUserFull(double userId, Promise promise) {
         int offset = (int) offsetArg;
         int limit = (int) limitArg;
         try {
-            long uid = (long) userId; // تبدیل به long
-            TdApi.GetUserProfilePhotos request = new TdApi.GetUserProfilePhotos(uid, offset, limit);
+            Client c = requireClient(promise);
+            if (c == null) return;
 
-            client.send(request, object -> {
-                String rawJson = gson.toJson(object);
-
-                if (object.getConstructor() == TdApi.Error.CONSTRUCTOR) {
-                    TdApi.Error error = (TdApi.Error) object;
-                    promise.reject("TDLIB_ERROR", error.message);
-                } else {
-                    promise.resolve(rawJson);
-                }
-            });
+            TdApi.GetUserProfilePhotos request = new TdApi.GetUserProfilePhotos((long) userId, offset, limit);
+            sendRequest(c, request, promise, resolveJson(promise));
         } catch (Exception e) {
             promise.reject("GET_USER_PHOTOS_EXCEPTION", e.getMessage());
         }
@@ -727,40 +919,45 @@ public void getUserFull(double userId, Promise promise) {
     @ReactMethod
     public void getUsersCompat(ReadableArray userIds, Promise promise) {
         try {
-            if (userIds == null || userIds.size() == 0) {
+            // Client first, as on iOS: the per-user requests below drop their
+            // errors, so a missing client would look like "no users".
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (userIds == null) {
+                rejectInvalidInput(promise, "userIds must be an array");
+                return;
+            }
+            for (int i = 0; i < userIds.size(); i++) {
+                if (userIds.getType(i) != ReadableType.Number) {
+                    rejectInvalidInput(promise, "userIds must contain only numbers");
+                    return;
+                }
+            }
+            if (userIds.size() == 0) {
                 promise.resolve("[]");
                 return;
             }
 
-            final int size = userIds.size();
-            final ExecutorService pool = Executors.newFixedThreadPool(Math.min(8, size));
-            final CountDownLatch latch = new CountDownLatch(size);
-            final List<TdApi.User> users = new CopyOnWriteArrayList<>();
+            final long[] ids = toLongArray(userIds);
+            // Indexed slots keep the input order; users TDLib cannot find are
+            // left out, as on iOS.
+            final String[] users = new String[ids.length];
+            final AtomicInteger remaining = new AtomicInteger(ids.length);
 
-            for (int i = 0; i < size; i++) {
-                final long id = (long) userIds.getDouble(i);
-                pool.execute(() -> {
-                    client.send(new TdApi.GetUser(id), object -> {
+            for (int i = 0; i < ids.length; i++) {
+                final int index = i;
+                c.send(new TdApi.GetUser(ids[i]), object -> {
+                    try {
                         if (object instanceof TdApi.User) {
-                            users.add((TdApi.User) object);
+                            users[index] = gson.toJson(object);
                         }
-                        latch.countDown();
-                    });
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            promise.resolve(joinJsonArray(users));
+                        }
+                    }
                 });
             }
-
-            new Thread(() -> {
-                try {
-                    latch.await();
-                    pool.shutdown();
-                    String json = gson.toJson(users);
-                    promise.resolve(json);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    promise.reject("GET_USERS_COMPAT_INTERRUPTED", e.getMessage());
-                }
-            }).start();
-
         } catch (Throwable t) {
             promise.reject("GET_USERS_COMPAT_EXCEPTION", t.getMessage());
         }
@@ -770,27 +967,20 @@ public void getUserFull(double userId, Promise promise) {
     @ReactMethod
     public void getMessagesCompat(double chatId, ReadableArray messageIds, Promise promise) {
         try {
-            if (messageIds == null || messageIds.size() == 0) {
-                promise.resolve("{\"messages\": []}");
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (messageIds == null) {
+                rejectInvalidInput(promise, "messageIds must be an array");
+                return;
+            }
+            if (messageIds.size() == 0) {
+                // The messages object TDLib returns for no ids, as on iOS.
+                promise.resolve("{\"@type\":\"messages\",\"total_count\":0,\"messages\":[]}");
                 return;
             }
 
-            // convert messageIds to long[]
-            final int size = messageIds.size();
-            long[] ids = new long[size];
-            for (int i = 0; i < size; i++) {
-                ids[i] = (long) messageIds.getDouble(i);
-            }
-
-            // build request
-            TdApi.GetMessages request = new TdApi.GetMessages((long) chatId, ids);
-
-            // send to TDLib
-            client.send(request, object -> {
-                String json = gson.toJson(object);
-                promise.resolve(json);
-            });
-
+            TdApi.GetMessages request = new TdApi.GetMessages((long) chatId, toLongArray(messageIds));
+            sendRequest(c, request, promise, resolveJson(promise));
         } catch (Throwable t) {
             promise.reject("GET_MESSAGES_COMPAT_EXCEPTION", t.getMessage());
         }
@@ -800,154 +990,89 @@ public void getUserFull(double userId, Promise promise) {
 @Override
 @ReactMethod
 public void searchPublicChat(String username, Promise promise) {
-    if (client == null) {
-        promise.reject("NO_CLIENT", "TDLib client is not initialized");
+    Client c = requireClient(promise);
+    if (c == null) return;
+    final String trimmed = username != null ? username.trim() : "";
+    final String clean = trimmed.startsWith("@") ? trimmed.substring(1) : trimmed;
+    // Checked after stripping '@', so "@" alone is rejected here, as on iOS.
+    if (clean.isEmpty()) {
+        rejectInvalidInput(promise, "username must be a non-empty string");
         return;
     }
-    if (username == null || username.trim().isEmpty()) {
-        promise.reject("INVALID_USERNAME", "username is empty");
-        return;
-    }
-
-    final String clean = username.startsWith("@") ? username.substring(1) : username;
 
     try {
         TdApi.SearchPublicChat request = new TdApi.SearchPublicChat(clean);
-        client.send(request, object -> {
-            if (object == null) {
-                promise.reject("NULL_RESPONSE", "TDLib returned null");
-                return;
-            }
-
-            if (object.getConstructor() == TdApi.Error.CONSTRUCTOR) {
-                TdApi.Error error = (TdApi.Error) object;
-                // include error code as the error code string, and message as details
-                promise.reject(Integer.toString(error.code), error.message != null ? error.message : "unknown error");
-                return;
-            }
-
-            if (object.getConstructor() == TdApi.Chat.CONSTRUCTOR) {
-                TdApi.Chat chat = (TdApi.Chat) object;
-                // Option A — send JSON string to JS:
-                String rawJson = gson.toJson(chat);
-                promise.resolve(rawJson);
-
-                // Option B — (recommended) convert to WritableMap to return structured data:
-                // WritableMap map = Arguments.createMap();
-                // map.putDouble("id", chat.id);
-                // if (chat.title != null) map.putString("title", chat.title);
-                // if (chat.username != null) map.putString("username", chat.username);
-                // // etc...
-                // promise.resolve(map);
-                return;
-            }
-
-            // Fallback — return whatever TDLib gave as JSON
-            promise.resolve(gson.toJson(object));
-        });
+        // Resolves the chat JSON (or whatever TDLib returned).
+        sendRequest(c, request, promise, resolveJson(promise));
     } catch (Exception e) {
         promise.reject("SEARCH_PUBLIC_CHAT_EXCEPTION", e.getMessage() == null ? e.toString() : e.getMessage());
     }
 }
 
 
-
-
-
-
-
-
-
 @Override
 @ReactMethod
 public void searchChats(String query, double limitArg, Promise promise) {
     int limit = (int) limitArg;
-    if (client == null) {
-        promise.reject("NO_CLIENT", "TDLib client is not initialized");
+    Client c = requireClient(promise);
+    if (c == null) return;
+    // An empty query is valid (TDLib returns recently found chats); null is not.
+    if (query == null) {
+        rejectInvalidInput(promise, "query must be a string");
         return;
     }
-    if (query == null) query = "";
     final String q = query.trim();
     final int lim = Math.max(1, Math.min(limit, 50)); // sanitize limit
 
     try {
         TdApi.SearchChats req = new TdApi.SearchChats(q, null, lim);
-        client.send(req, resp -> {
-            try {
-                if (resp == null) {
+        sendRequest(c, req, promise, resp -> {
+            if (resp.getConstructor() == TdApi.Chats.CONSTRUCTOR) {
+                TdApi.Chats chats = (TdApi.Chats) resp;
+                long[] ids = chats.chatIds != null ? chats.chatIds : new long[0];
+                if (ids.length == 0) {
                     promise.resolve("[]");
                     return;
                 }
-                if (resp.getConstructor() == TdApi.Error.CONSTRUCTOR) {
-                    TdApi.Error err = (TdApi.Error) resp;
-                    promise.reject(Integer.toString(err.code), err.message != null ? err.message : "searchChats error");
-                    return;
-                }
-                if (resp.getConstructor() == TdApi.Chats.CONSTRUCTOR) {
-                    TdApi.Chats chats = (TdApi.Chats) resp;
-                    long[] ids = chats.chatIds != null ? chats.chatIds : new long[0];
-                    if (ids.length == 0) {
-                        promise.resolve("[]");
-                        return;
-                    }
-                    // fetch each chat preserving order
-                    final String[] out = new String[ids.length];
-                    final CountDownLatch latch = new CountDownLatch(ids.length);
-                    for (int i = 0; i < ids.length; i++) {
-                        final int index = i;
-                        client.send(new TdApi.GetChat(ids[i]), chatObj -> {
-                            try {
-                                if (chatObj != null && chatObj.getConstructor() == TdApi.Chat.CONSTRUCTOR) {
-                                    out[index] = gson.toJson(chatObj);
-                                }
-                            } catch (Exception ignored) {}
-                            finally { latch.countDown(); }
-                        });
-                    }
-                    // Offload await to a worker thread so we don't block the TDLib callback dispatcher.
-                    new Thread(() -> {
+                // fetch each chat preserving order
+                final String[] out = new String[ids.length];
+                final CountDownLatch latch = new CountDownLatch(ids.length);
+                for (int i = 0; i < ids.length; i++) {
+                    final int index = i;
+                    c.send(new TdApi.GetChat(ids[i]), chatObj -> {
                         try {
-                            boolean completed = latch.await(10, TimeUnit.SECONDS);
-                            if (!completed) {
-                                promise.reject("SEARCHCHATS_TIMEOUT",
-                                    "Timed out waiting for chat details (" + latch.getCount() + " remaining)");
-                                return;
+                            if (chatObj != null && chatObj.getConstructor() == TdApi.Chat.CONSTRUCTOR) {
+                                out[index] = gson.toJson(chatObj);
                             }
-                        } catch (InterruptedException ignored) {
-                            Thread.currentThread().interrupt();
-                            promise.reject("SEARCHCHATS_INTERRUPTED", "Interrupted while fetching chat details");
+                        } catch (Exception ignored) {}
+                        finally { latch.countDown(); }
+                    });
+                }
+                // Offload await to a worker thread so we don't block the TDLib callback dispatcher.
+                new Thread(() -> {
+                    try {
+                        boolean completed = latch.await(10, TimeUnit.SECONDS);
+                        if (!completed) {
+                            promise.reject("SEARCHCHATS_TIMEOUT",
+                                "Timed out waiting for chat details (" + latch.getCount() + " remaining)");
                             return;
                         }
-                        StringBuilder sb = new StringBuilder("[");
-                        boolean first = true;
-                        for (String r : out) {
-                            if (r != null) {
-                                if (!first) sb.append(",");
-                                sb.append(r);
-                                first = false;
-                            }
-                        }
-                        sb.append("]");
-                        promise.resolve(sb.toString());
-                    }).start();
-                    return;
-                }
-                // fallback: return whatever responded
-                promise.resolve(gson.toJson(resp));
-            } catch (Exception e) {
-                promise.reject("SEARCHCHATS_EXCEPTION", e.getMessage());
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        promise.reject("SEARCHCHATS_INTERRUPTED", "Interrupted while fetching chat details");
+                        return;
+                    }
+                    promise.resolve(joinJsonArray(out));
+                }).start();
+                return;
             }
+            // fallback: return whatever responded
+            promise.resolve(gson.toJson(resp));
         });
     } catch (Exception e) {
         promise.reject("SEARCHCHATS_EXCEPTION", e.getMessage());
     }
 }
-
-
-
-
-
-
 
 
     @Override
@@ -956,6 +1081,9 @@ public void searchChats(String query, double limitArg, Promise promise) {
         int limit = (int) limitArg;
         int offset = (int) offsetArg;
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
             TdApi.GetChatHistory request = new TdApi.GetChatHistory(
                     (long) chatId,
                     (long) fromMessageId,
@@ -964,11 +1092,10 @@ public void searchChats(String query, double limitArg, Promise promise) {
                     false
             );
 
-            client.send(request, object -> {
+            sendRequest(c, request, promise, object -> {
                 if (object instanceof TdApi.Messages) {
                     TdApi.Messages messages = (TdApi.Messages) object;
                     WritableArray resultArray = Arguments.createArray();
-                    // use class-level gson (TdLibJson.GSON)
 
                     for (TdApi.Message message : messages.messages) {
                         WritableMap messageMap = Arguments.createMap();
@@ -992,14 +1119,13 @@ public void searchChats(String query, double limitArg, Promise promise) {
     public void downloadFile(double fileIdArg, Promise promise) {
         int fileId = (int) fileIdArg;
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            // synchronous=true: TDLib answers when the download has finished,
+            // failed or been canceled. No timeout, so large files can finish.
             TdApi.DownloadFile request = new TdApi.DownloadFile(fileId, 1, 0, 0, true);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                String json = gson.toJson(object);
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", json);
-                promise.resolve(result);
-            });
+            sendRequest(c, request, promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("DOWNLOAD_ERROR", e.getMessage());
         }
@@ -1009,18 +1135,19 @@ public void searchChats(String query, double limitArg, Promise promise) {
     @ReactMethod
     public void downloadFileByRemoteId(String remoteId, Promise promise) {
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(remoteId)) {
+                rejectInvalidInput(promise, "remoteId must be a non-empty string");
+                return;
+            }
+
             TdApi.GetRemoteFile getFileRequest = new TdApi.GetRemoteFile(remoteId, null);
-            client.send(getFileRequest, object -> {
+            sendRequest(c, getFileRequest, promise, object -> {
                 if (object instanceof TdApi.File) {
                     int fileId = ((TdApi.File) object).id;
                     TdApi.DownloadFile downloadRequest = new TdApi.DownloadFile(fileId, 1, 0, 0, true);
-                    client.send(downloadRequest, result -> {
-                        // use class-level gson (TdLibJson.GSON)
-                        String json = gson.toJson(result);
-                        WritableMap map = Arguments.createMap();
-                        map.putString("raw", json);
-                        promise.resolve(map);
-                    });
+                    sendRequest(c, downloadRequest, promise, resolveRaw(promise));
                 } else {
                     promise.reject("RESOLVE_FAILED", "Could not resolve file by remote id");
                 }
@@ -1080,14 +1207,11 @@ public void searchChats(String query, double limitArg, Promise promise) {
     public void cancelDownloadFile(double fileIdArg, boolean onlyIfPending, Promise promise) {
         int fileId = (int) fileIdArg;
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
             TdApi.CancelDownloadFile request = new TdApi.CancelDownloadFile(fileId, onlyIfPending);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                String json = gson.toJson(object);
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", json);
-                promise.resolve(result);
-            });
+            sendRequest(c, request, promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("CANCEL_DOWNLOAD_ERROR", e.getMessage());
         }
@@ -1097,50 +1221,31 @@ public void searchChats(String query, double limitArg, Promise promise) {
     @ReactMethod
     public void cancelDownloadByRemoteId(String remoteFileId, boolean onlyIfPending, Promise promise) {
         try {
-            // 1) درخواست گرفتن اطلاعات فایل از روی remote id
-            TdApi.GetRemoteFile getReq = new TdApi.GetRemoteFile(remoteFileId, null);
-            client.send(getReq, getFileResult -> {
-                try {
-                    // use class-level gson (TdLibJson.GSON)
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(remoteFileId)) {
+                rejectInvalidInput(promise, "remoteFileId must be a non-empty string");
+                return;
+            }
 
-                    // در برخی bindingها ممکنه object از نوع TdApi.File یا TdApi.Error برگرده
-                    if (getFileResult instanceof TdApi.File) {
-                        TdApi.File file = (TdApi.File) getFileResult;
-                        int tdFileId = file.id; // this is TDLib file id (int)
-                        
-                        // اگر tdFileId معتبر باشه -> میتونیم cancel کنیم
-                        if (tdFileId != 0) {
-                            TdApi.CancelDownloadFile cancelReq = new TdApi.CancelDownloadFile(tdFileId, onlyIfPending);
-                            client.send(cancelReq, cancelRes -> {
-                                try {
-                                    String json = gson.toJson(cancelRes);
-                                    WritableMap result = Arguments.createMap();
-                                    result.putString("raw", json);
-                                    // اطلاعات مفیدتر هم میتونید اضافه کنید:
-                                    result.putInt("tdFileId", tdFileId);
-                                    result.putString("remoteFileId", remoteFileId);
-                                    promise.resolve(result);
-                                } catch (Exception e) {
-                                    promise.reject("CANCEL_BY_REMOTE_CB_ERROR", e.getMessage());
-                                }
-                            });
-                        } else {
-                            // فایل شناسه td (محلی) نداره — نمیشه مستقیم cancel کرد
-                            WritableMap result = Arguments.createMap();
-                            result.putString("raw", gson.toJson(getFileResult));
-                            result.putString("error", "NO_TD_FILE_ID");
-                            result.putString("message", "GetRemoteFile returned file with id=0; cannot cancel by tdFileId.");
-                            promise.resolve(result);
-                        }
-                    } else {
-                        // اگر یک ارور یا چیز دیگه برگشت (مثلاً TdApi.Error)
-                        String json = gson.toJson(getFileResult);
-                        WritableMap result = Arguments.createMap();
-                        result.putString("raw", json);
+            // Resolve the remote id to a TDLib file id first.
+            TdApi.GetRemoteFile getReq = new TdApi.GetRemoteFile(remoteFileId, null);
+            sendRequest(c, getReq, promise, getFileResult -> {
+                int tdFileId = getFileResult instanceof TdApi.File ? ((TdApi.File) getFileResult).id : 0;
+                if (tdFileId != 0) {
+                    TdApi.CancelDownloadFile cancelReq = new TdApi.CancelDownloadFile(tdFileId, onlyIfPending);
+                    sendRequest(c, cancelReq, promise, cancelRes -> {
+                        WritableMap result = rawResult(cancelRes);
+                        result.putInt("tdFileId", tdFileId);
+                        result.putString("remoteFileId", remoteFileId);
                         promise.resolve(result);
-                    }
-                } catch (Exception ex) {
-                    promise.reject("CANCEL_BY_REMOTE_ERROR", ex.getMessage());
+                    });
+                } else {
+                    // No TDLib file id, so there is nothing to cancel.
+                    WritableMap result = rawResult(getFileResult);
+                    result.putString("error", "NO_TD_FILE_ID");
+                    result.putString("message", "GetRemoteFile returned file with id=0; cannot cancel by tdFileId.");
+                    promise.resolve(result);
                 }
             });
         } catch (Exception e) {
@@ -1153,61 +1258,65 @@ public void searchChats(String query, double limitArg, Promise promise) {
     public void getFile(double fileIdArg, Promise promise) {
         int fileId = (int) fileIdArg;
         try {
-            TdApi.GetFile request = new TdApi.GetFile(fileId);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.GetFile(fileId), promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_FILE_ERROR", e.getMessage());
         }
+    }
+
+    // Default send options. The reply goes into SendMessage.replyTo, never here.
+    private static TdApi.MessageSendOptions defaultSendOptions() {
+        return new TdApi.MessageSendOptions(
+            null,   // suggestedPostInfo
+            false,  // disableNotification
+            false,  // fromBackground
+            false,  // protectContent
+            false,  // allowPaidBroadcast
+            0L,     // paidMessageStarCount
+            false,  // updateOrderOfInstalledStickerSets
+            null,   // schedulingState
+            0L,     // effectId
+            0,      // sendingId
+            false   // onlyPreview
+        );
+    }
+
+    private static TdApi.InputMessageReplyTo replyToMessage(double replyToMessageId) {
+        return replyToMessageId > 0
+            ? new TdApi.InputMessageReplyToMessage((long) replyToMessageId, null, 0, "")
+            : null;
     }
 
 @Override
 @ReactMethod
 public void sendMessage(double chatId, String text, double replyToMessageId, Promise promise) {
     try {
+        Client c = requireClient(promise);
+        if (c == null) return;
+        if (text == null || text.isEmpty()) {
+            rejectInvalidInput(promise, "text must be a non-empty string");
+            return;
+        }
+
         TdApi.InputMessageText input = new TdApi.InputMessageText(
             new TdApi.FormattedText(text, null),
             null,
             false
         );
 
-        TdApi.MessageSendOptions sendOptions = new TdApi.MessageSendOptions(
-            null,   // InputSuggestedPostInfo
-            false,  // disableNotification
-            false,  // fromBackground
-            false,  // protectContent
-            false,  // updateOrderOfInstalledStickerSets
-            0L,     // replyToMessageId (deprecated on options; use InputMessageReplyTo below)
-            false,  // onlyPreview
-            null,   // schedulingState
-            0L,     // effectId
-            0,      // sendingId
-            false   // sendAsDraft
-        );
-
-        TdApi.InputMessageReplyTo replyTo = replyToMessageId > 0
-            ? new TdApi.InputMessageReplyToMessage((long) replyToMessageId, null, 0, "")
-            : null;
-
         TdApi.SendMessage request = new TdApi.SendMessage(
             (long) chatId,
             null,   // MessageTopic (null = normal chat)
-            replyTo,
-            sendOptions,
+            replyToMessage(replyToMessageId),
+            defaultSendOptions(),
             null,
             input
         );
 
-        client.send(request, object -> {
-            WritableMap result = Arguments.createMap();
-            result.putString("raw", gson.toJson(object));
-            promise.resolve(result);
-        });
-
+        sendRequest(c, request, promise, resolveRaw(promise));
     } catch (Exception e) {
         promise.reject("SEND_ERROR", e);
     }
@@ -1217,33 +1326,12 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void getMessage(double chatId, double messageId, Promise promise) {
         try {
-            long chatIdLong = (long) chatId;
-            long messageIdLong = (long) messageId;
+            Client c = requireClient(promise);
+            if (c == null) return;
 
-            // ارسال ViewMessages برای اطمینان از آپدیت شدن interactionInfo
-            TdApi.ViewMessages viewMessages = new TdApi.ViewMessages(
-                chatIdLong,
-                new long[]{messageIdLong},
-                new TdApi.MessageSourceChatHistory(), // یا null
-                true
-            );
-
-            client.send(viewMessages, ignored -> {
-                try {
-                    Thread.sleep(300); // صبر برای آپدیت interactionInfo
-                } catch (InterruptedException e) {
-                    Log.w("TDLib", "Sleep interrupted");
-                }
-
-                // گرفتن پیام
-                TdApi.GetMessage request = new TdApi.GetMessage(chatIdLong, messageIdLong);
-                client.send(request, messageObject -> {
-                    WritableMap result = Arguments.createMap();
-                    result.putString("raw", gson.toJson(messageObject));
-                    promise.resolve(result);
-                });
-            });
-
+            // Only reads the message; viewMessages marks messages read.
+            TdApi.GetMessage request = new TdApi.GetMessage((long) chatId, (long) messageId);
+            sendRequest(c, request, promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_MESSAGE_ERROR", e.getMessage());
         }
@@ -1253,24 +1341,14 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void openChat(double chatId, Promise promise) {
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
             long chatIdLong = (long) chatId;
 
-            TdApi.OpenChat openChat = new TdApi.OpenChat(chatIdLong);
-            client.send(openChat, ignored -> {
-                try {
-                    Thread.sleep(300); // مکث کوتاه برای بروزرسانی state چت
-                } catch (InterruptedException e) {
-                    Log.w("TDLib", "Sleep interrupted");
-                }
-
-                TdApi.GetChat getChat = new TdApi.GetChat(chatIdLong);
-                client.send(getChat, chatObject -> {
-                    WritableMap result = Arguments.createMap();
-                    result.putString("raw", gson.toJson(chatObject));
-                    promise.resolve(result);
-                });
-            });
-
+            // TDLib handles a client's requests in order, so getChat sent after
+            // the openChat result already sees the opened chat.
+            sendRequest(c, new TdApi.OpenChat(chatIdLong), promise, ignored ->
+                sendRequest(c, new TdApi.GetChat(chatIdLong), promise, resolveRaw(promise)));
         } catch (Exception e) {
             promise.reject("OPEN_CHAT_ERROR", e.getMessage());
         }
@@ -1280,15 +1358,14 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void closeChat(double chatId, Promise promise) {
         try {
-            long chatIdLong = (long) chatId;
+            Client c = requireClient(promise);
+            if (c == null) return;
 
-            TdApi.CloseChat closeChat = new TdApi.CloseChat(chatIdLong);
-            client.send(closeChat, result -> {
+            sendRequest(c, new TdApi.CloseChat((long) chatId), promise, result -> {
                 WritableMap res = Arguments.createMap();
                 res.putBoolean("success", true);
                 promise.resolve(res);
             });
-
         } catch (Exception e) {
             promise.reject("CLOSE_CHAT_ERROR", e.getMessage());
         }
@@ -1299,23 +1376,18 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void getAddedReactions(double chatId, double messageId, Promise promise) {
         try {
-            long chatIdLong = (long) chatId;
-            long messageIdLong = (long) messageId;
+            Client c = requireClient(promise);
+            if (c == null) return;
 
             TdApi.GetMessageAddedReactions addedReactionsRequest = new TdApi.GetMessageAddedReactions(
-                chatIdLong,
-                messageIdLong,
-                null,   // واکنش خاص نمی‌خوایم، همه رو می‌گیریم
-                "",     // offset اول
-                50      // حداکثر ۵۰ ری‌اکشن
+                (long) chatId,
+                (long) messageId,
+                null,   // all reaction types
+                "",     // first page
+                50      // at most 50 reactions
             );
 
-            client.send(addedReactionsRequest, result -> {
-                WritableMap map = Arguments.createMap();
-                map.putString("raw", gson.toJson(result));
-                promise.resolve(map);
-            });
-
+            sendRequest(c, addedReactionsRequest, promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_ADDED_REACTIONS_ERROR", e.getMessage());
         }
@@ -1325,13 +1397,10 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void getChat(double chatId, Promise promise) {
         try {
-            TdApi.GetChat request = new TdApi.GetChat((long) chatId);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.GetChat((long) chatId), promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_CHAT_ERROR", e.getMessage());
         }
@@ -1341,13 +1410,10 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void getSupergroup(double supergroupId, Promise promise) {
         try {
-            TdApi.GetSupergroup request = new TdApi.GetSupergroup((long) supergroupId);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.GetSupergroup((long) supergroupId), promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_SUPERGROUP_ERROR", e.getMessage());
         }
@@ -1358,13 +1424,10 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void joinChat(double chatId, Promise promise) {
         try {
-            TdApi.JoinChat request = new TdApi.JoinChat((long) chatId);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.JoinChat((long) chatId), promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("JOIN_CHAT_ERROR", e.getMessage());
         }
@@ -1374,13 +1437,10 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void leaveChat(double chatId, Promise promise) {
         try {
-            TdApi.LeaveChat request = new TdApi.LeaveChat((long) chatId);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.LeaveChat((long) chatId), promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("LEAVE_CHAT_ERROR", e.getMessage());
         }
@@ -1390,14 +1450,12 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void getChatMember(double chatId, double userId, Promise promise) {
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
             TdApi.MessageSender user = new TdApi.MessageSenderUser((long) userId);
             TdApi.GetChatMember request = new TdApi.GetChatMember((long) chatId, user);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            sendRequest(c, request, promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_CHAT_MEMBER_ERROR", e.getMessage());
         }
@@ -1407,13 +1465,11 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
     @ReactMethod
     public void getMessageThread(double chatId, double messageId, Promise promise) {
         try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
             TdApi.GetMessageThread request = new TdApi.GetMessageThread((long) chatId, (long) messageId);
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            sendRequest(c, request, promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_MESSAGE_THREAD_ERROR", e.getMessage());
         }
@@ -1425,23 +1481,20 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
         int offset = (int) offsetArg;
         int limit = (int) limitArg;
         try {
-            int safeLimit = Math.max(limit, 1);
-            int safeOffset = offset > 0 ? 0 : offset; // مطمئن شو offset مثبت نیست
+            Client c = requireClient(promise);
+            if (c == null) return;
 
+            // The offset goes to TDLib unchanged, as on iOS; TDLib rejects
+            // values it does not accept.
             TdApi.GetMessageThreadHistory request = new TdApi.GetMessageThreadHistory(
                 (long) chatId,
                 (long) messageThreadId,
                 (long) fromMessageId,
-                safeOffset,
-                safeLimit
+                offset,
+                Math.max(limit, 1)
             );
 
-            client.send(request, object -> {
-                // use class-level gson (TdLibJson.GSON)
-                WritableMap result = Arguments.createMap();
-                result.putString("raw", gson.toJson(object));
-                promise.resolve(result);
-            });
+            sendRequest(c, request, promise, resolveRaw(promise));
         } catch (Exception e) {
             promise.reject("GET_THREAD_HISTORY_ERROR", e.getMessage());
         }
@@ -1451,6 +1504,9 @@ public void sendMessage(double chatId, String text, double replyToMessageId, Pro
 @ReactMethod
 public void getChatMessagePosition(double chatId, double messageId, double threadId, Promise promise) {
     try {
+        Client c = requireClient(promise);
+        if (c == null) return;
+
         TdApi.MessageTopic topic =
             threadId != 0
                 ? new TdApi.MessageTopicForum((int) threadId) // MUST be int
@@ -1464,14 +1520,11 @@ public void getChatMessagePosition(double chatId, double messageId, double threa
                 (long) messageId
             );
 
-        client.send(request, object -> {
-            WritableMap result = Arguments.createMap();
-            result.putString("raw", gson.toJson(object));
-
+        sendRequest(c, request, promise, object -> {
+            WritableMap result = rawResult(object);
             if (object instanceof TdApi.Count) {
                 result.putInt("count", ((TdApi.Count) object).count);
             }
-
             promise.resolve(result);
         });
 
@@ -1486,21 +1539,21 @@ public void getChatMessagePosition(double chatId, double messageId, double threa
     @ReactMethod
     public void viewMessages(double chatId, ReadableArray messageIds, boolean forceRead, Promise promise) {
         try {
-            long[] ids = new long[messageIds.size()];
-            for (int i = 0; i < messageIds.size(); i++) {
-                ids[i] = (long) messageIds.getDouble(i);
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (messageIds == null) {
+                rejectInvalidInput(promise, "messageIds must be an array");
+                return;
             }
 
             TdApi.ViewMessages view = new TdApi.ViewMessages(
                 (long) chatId,
-                ids,
+                toLongArray(messageIds),
                 new TdApi.MessageSourceChatHistory(), // user viewed messages inside the chat
                 forceRead
             );
 
-            client.send(view, result -> {
-                promise.resolve(gson.toJson(result));
-            });
+            sendRequest(c, view, promise, resolveJson(promise));
         } catch (Exception e) {
             promise.reject("VIEW_MESSAGES_ERROR", e.getMessage());
         }
@@ -1510,35 +1563,18 @@ public void getChatMessagePosition(double chatId, double messageId, double threa
 @ReactMethod
 public void addComment(double chatId, double threadId, double replyToMessageId, String text, Promise promise) {
     try {
+        Client c = requireClient(promise);
+        if (c == null) return;
+        if (text == null || text.isEmpty()) {
+            rejectInvalidInput(promise, "text must be a non-empty string");
+            return;
+        }
+
         TdApi.InputMessageText content = new TdApi.InputMessageText(
             new TdApi.FormattedText(text, null),
             null,
             true
         );
-
-        TdApi.MessageSendOptions sendOptions = new TdApi.MessageSendOptions(
-            null,
-            false,
-            false,
-            false,
-            false,
-            replyToMessageId > 0 ? (long) replyToMessageId : 0L,
-            false,
-            null,
-            0L,
-            0,
-            false
-        );
-
-        TdApi.InputMessageReplyTo replyTo =
-            replyToMessageId > 0
-                ? new TdApi.InputMessageReplyToMessage(
-                    (long) replyToMessageId,
-                    null,
-                    0,
-                    ""
-                  )
-                : null;
 
         TdApi.MessageTopic topic = threadId != 0
             ? new TdApi.MessageTopicForum((int) threadId)
@@ -1547,13 +1583,13 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
         TdApi.SendMessage sendMessage = new TdApi.SendMessage(
             (long) chatId,
             topic,
-            replyTo,
-            sendOptions,
+            replyToMessage(replyToMessageId),
+            defaultSendOptions(),
             null,
             content
         );
 
-        client.send(sendMessage, result -> {
+        sendRequest(c, sendMessage, promise, result -> {
             if (result instanceof TdApi.Message) {
                 promise.resolve(gson.toJson(result));
             } else {
@@ -1577,12 +1613,14 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
         Promise promise
     ) {
         try {
-            if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
-                return;
-            }
+            Client c = requireClient(promise);
+            if (c == null) return;
             if (messageThreadId <= 0) {
                 promise.reject("ADD_CHANNEL_COMMENT_ERROR", "messageThreadId must be a positive message thread id");
+                return;
+            }
+            if (text == null || text.isEmpty()) {
+                rejectInvalidInput(promise, "text must be a non-empty string");
                 return;
             }
 
@@ -1592,26 +1630,16 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
                 true
             );
 
-            TdApi.InputMessageReplyTo replyTo =
-                replyToMessageId > 0
-                    ? new TdApi.InputMessageReplyToMessage(
-                        (long) replyToMessageId,
-                        null,
-                        0,
-                        ""
-                      )
-                    : null;
-
             TdApi.SendMessage sendMessage = new TdApi.SendMessage(
                 (long) chatId,
                 new TdApi.MessageTopicThread((long) messageThreadId),
-                replyTo,
+                replyToMessage(replyToMessageId),
                 null,
                 null,
                 content
             );
 
-            client.send(sendMessage, result -> {
+            sendRequest(c, sendMessage, promise, result -> {
                 if (result instanceof TdApi.Message) {
                     promise.resolve(gson.toJson(result));
                 } else {
@@ -1627,13 +1655,16 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
         @ReactMethod
         public void deleteComment(double chatId, double messageId, Promise promise) {
             try {
+                Client c = requireClient(promise);
+                if (c == null) return;
+
                 TdApi.DeleteMessages deleteMessages = new TdApi.DeleteMessages(
                     (long) chatId,
                     new long[]{ (long) messageId },
                     true  // revoke for everyone (delete for all)
                 );
 
-                client.send(deleteMessages, result -> {
+                sendRequest(c, deleteMessages, promise, result -> {
                     if (result instanceof TdApi.Ok) {
                         promise.resolve(true);
                     } else {
@@ -1649,28 +1680,22 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
         @ReactMethod
         public void deleteMessages(double chatId, ReadableArray messageIds, boolean revoke, Promise promise) {
             try {
-                if (client == null) {
-                    promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+                Client c = requireClient(promise);
+                if (c == null) return;
+                if (messageIds == null) {
+                    rejectInvalidInput(promise, "messageIds must be an array");
                     return;
-                }
-
-                long[] ids = new long[messageIds.size()];
-                for (int i = 0; i < messageIds.size(); i++) {
-                    ids[i] = (long) messageIds.getDouble(i);
                 }
 
                 TdApi.DeleteMessages deleteMessages = new TdApi.DeleteMessages(
                     (long) chatId,
-                    ids,
+                    toLongArray(messageIds),
                     revoke
                 );
 
-                client.send(deleteMessages, result -> {
+                sendRequest(c, deleteMessages, promise, result -> {
                     if (result instanceof TdApi.Ok) {
                         promise.resolve(true);
-                    } else if (result instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) result;
-                        promise.reject("DELETE_MESSAGES_ERROR", error.message);
                     } else {
                         promise.reject("DELETE_MESSAGES_FAILED", "Unexpected response from TDLib");
                     }
@@ -1709,23 +1734,16 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
     public void loadChats(double limitArg, Promise promise) {
         int limit = (int) limitArg;
         try {
-            if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
-                return;
-            }
+            Client c = requireClient(promise);
+            if (c == null) return;
 
             TdApi.LoadChats request = new TdApi.LoadChats(null, limit);
-            client.send(request, object -> {
-                if (object instanceof TdApi.Ok) {
+            c.send(request, object -> {
+                // Error 404 means we've reached the end of the chat list
+                if (object instanceof TdApi.Error && ((TdApi.Error) object).code == 404) {
+                    promise.resolve("No more chats to load");
+                } else if (!rejectIfError(object, promise)) {
                     promise.resolve("Chats loaded successfully");
-                } else if (object instanceof TdApi.Error) {
-                    TdApi.Error error = (TdApi.Error) object;
-                    // Error 404 means we've reached the end of the chat list
-                    if (error.code == 404) {
-                        promise.resolve("No more chats to load");
-                    } else {
-                        promise.reject("LOAD_CHATS_ERROR", error.message);
-                    }
                 }
             });
         } catch (Exception e) {
@@ -1738,67 +1756,54 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
     public void getChats(double limitArg, Promise promise) {
         int limit = (int) limitArg;
         try {
-            if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
-                return;
-            }
+            Client c = requireClient(promise);
+            if (c == null) return;
 
             TdApi.GetChats request = new TdApi.GetChats(null, limit);
-            client.send(request, object -> {
-                if (object instanceof TdApi.Chats) {
-                    TdApi.Chats chats = (TdApi.Chats) object;
-                    long[] ids = chats.chatIds != null ? chats.chatIds : new long[0];
-
-                    if (ids.length == 0) {
-                        promise.resolve("[]");
-                        return;
-                    }
-
-                    final String[] results = new String[ids.length];
-                    final CountDownLatch latch = new CountDownLatch(ids.length);
-
-                    for (int i = 0; i < ids.length; i++) {
-                        final int index = i;
-                        client.send(new TdApi.GetChat(ids[i]), chatObj -> {
-                            try {
-                                if (chatObj instanceof TdApi.Chat) {
-                                    results[index] = gson.toJson(chatObj);
-                                }
-                            } catch (Exception ignored) {
-                            } finally {
-                                latch.countDown();
-                            }
-                        });
-                    }
-
-                    new Thread(() -> {
-                        try {
-                            boolean completed = latch.await(10, TimeUnit.SECONDS);
-                            if (!completed) {
-                                promise.reject("GET_CHATS_TIMEOUT",
-                                    "Timed out waiting for chat details (" + latch.getCount() + " remaining)");
-                                return;
-                            }
-                            StringBuilder sb = new StringBuilder("[");
-                            boolean first = true;
-                            for (String r : results) {
-                                if (r != null) {
-                                    if (!first) sb.append(",");
-                                    sb.append(r);
-                                    first = false;
-                                }
-                            }
-                            sb.append("]");
-                            promise.resolve(sb.toString());
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            promise.reject("GET_CHATS_INTERRUPTED", e.getMessage());
-                        }
-                    }).start();
-                } else if (object instanceof TdApi.Error) {
-                    TdApi.Error error = (TdApi.Error) object;
-                    promise.reject("GET_CHATS_ERROR", error.message);
+            sendRequest(c, request, promise, object -> {
+                if (!(object instanceof TdApi.Chats)) {
+                    promise.reject("GET_CHATS_UNEXPECTED_RESPONSE", "Unexpected response from TDLib");
+                    return;
                 }
+                TdApi.Chats chats = (TdApi.Chats) object;
+                long[] ids = chats.chatIds != null ? chats.chatIds : new long[0];
+
+                if (ids.length == 0) {
+                    promise.resolve("[]");
+                    return;
+                }
+
+                final String[] results = new String[ids.length];
+                final CountDownLatch latch = new CountDownLatch(ids.length);
+
+                for (int i = 0; i < ids.length; i++) {
+                    final int index = i;
+                    c.send(new TdApi.GetChat(ids[i]), chatObj -> {
+                        try {
+                            if (chatObj instanceof TdApi.Chat) {
+                                results[index] = gson.toJson(chatObj);
+                            }
+                        } catch (Exception ignored) {
+                        } finally {
+                            latch.countDown();
+                        }
+                    });
+                }
+
+                new Thread(() -> {
+                    try {
+                        boolean completed = latch.await(10, TimeUnit.SECONDS);
+                        if (!completed) {
+                            promise.reject("GET_CHATS_TIMEOUT",
+                                "Timed out waiting for chat details (" + latch.getCount() + " remaining)");
+                            return;
+                        }
+                        promise.resolve(joinJsonArray(results));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        promise.reject("GET_CHATS_INTERRUPTED", e.getMessage());
+                    }
+                }).start();
             });
         } catch (Exception e) {
             promise.reject("GET_CHATS_EXCEPTION", e.getMessage());
@@ -1809,24 +1814,23 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
     @ReactMethod
     public void getOption(String name, Promise promise) {
         try {
-            if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(name)) {
+                rejectInvalidInput(promise, "name must be a non-empty string");
                 return;
             }
 
-            TdApi.GetOption request = new TdApi.GetOption(name);
-            client.send(request, object -> {
+            sendRequest(c, new TdApi.GetOption(name), promise, object -> {
                 if (object instanceof TdApi.OptionValueString) {
                     promise.resolve(((TdApi.OptionValueString) object).value);
                 } else if (object instanceof TdApi.OptionValueInteger) {
                     promise.resolve(String.valueOf(((TdApi.OptionValueInteger) object).value));
                 } else if (object instanceof TdApi.OptionValueBoolean) {
+                    // "true" / "false", the same on iOS.
                     promise.resolve(String.valueOf(((TdApi.OptionValueBoolean) object).value));
                 } else if (object instanceof TdApi.OptionValueEmpty) {
                     promise.resolve(null);
-                } else if (object instanceof TdApi.Error) {
-                    TdApi.Error error = (TdApi.Error) object;
-                    promise.reject("GET_OPTION_ERROR", error.message);
                 } else {
                     promise.resolve(gson.toJson(object));
                 }
@@ -1840,20 +1844,46 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
     @ReactMethod
     public void setOption(String name, ReadableMap value, Promise promise) {
         try {
-            if (client == null) {
-                promise.reject("CLIENT_NOT_INITIALIZED", "TDLib client is not initialized");
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(name)) {
+                rejectInvalidInput(promise, "name must be a non-empty string");
+                return;
+            }
+            if (value == null) {
+                rejectInvalidInput(promise, "value must be an object with type and value");
                 return;
             }
 
-            TdApi.OptionValue optionValue;
-            String type = value.getString("type");
+            String type = value.hasKey("type") && value.getType("type") == ReadableType.String
+                ? value.getString("type")
+                : null;
+            boolean hasValue = value.hasKey("value") && !value.isNull("value");
+            ReadableType valueType = hasValue ? value.getType("value") : ReadableType.Null;
 
+            TdApi.OptionValue optionValue;
             if ("string".equals(type)) {
+                if (valueType != ReadableType.String) {
+                    rejectInvalidInput(promise, "value.value must be a string");
+                    return;
+                }
                 optionValue = new TdApi.OptionValueString(value.getString("value"));
             } else if ("integer".equals(type)) {
+                if (valueType != ReadableType.Number) {
+                    rejectInvalidInput(promise, "value.value must be a number");
+                    return;
+                }
                 optionValue = new TdApi.OptionValueInteger((long) value.getDouble("value"));
             } else if ("boolean".equals(type)) {
-                optionValue = new TdApi.OptionValueBoolean(value.getBoolean("value"));
+                // iOS takes any NSNumber, so 1/0 work here too.
+                if (valueType == ReadableType.Boolean) {
+                    optionValue = new TdApi.OptionValueBoolean(value.getBoolean("value"));
+                } else if (valueType == ReadableType.Number) {
+                    optionValue = new TdApi.OptionValueBoolean(value.getDouble("value") != 0);
+                } else {
+                    rejectInvalidInput(promise, "value.value must be a boolean");
+                    return;
+                }
             } else if ("empty".equals(type)) {
                 optionValue = new TdApi.OptionValueEmpty();
             } else {
@@ -1861,15 +1891,8 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
                 return;
             }
 
-            TdApi.SetOption request = new TdApi.SetOption(name, optionValue);
-            client.send(request, object -> {
-                if (object instanceof TdApi.Ok) {
-                    promise.resolve("Option set successfully");
-                } else if (object instanceof TdApi.Error) {
-                    TdApi.Error error = (TdApi.Error) object;
-                    promise.reject("SET_OPTION_ERROR", error.message);
-                }
-            });
+            sendRequest(c, new TdApi.SetOption(name, optionValue), promise,
+                object -> promise.resolve("Option set successfully"));
         } catch (Exception e) {
             promise.reject("SET_OPTION_EXCEPTION", e.getMessage());
         }
@@ -1879,21 +1902,26 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
     @ReactMethod
     public void addMessageReaction(double chatId, double messageId, String emoji, Promise promise) {
         try {
-            TdApi.ReactionType reactionType = new TdApi.ReactionTypeEmoji(emoji);
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(emoji)) {
+                rejectInvalidInput(promise, "emoji must be a non-empty string");
+                return;
+            }
 
             TdApi.AddMessageReaction request = new TdApi.AddMessageReaction(
                     (long) chatId,
                     (long) messageId,
-                    reactionType,
+                    new TdApi.ReactionTypeEmoji(emoji),
                     false,  // isBig
                     false   // updateRecentReactions
             );
 
-            client.send(request, object -> {
+            sendRequest(c, request, promise, object -> {
                 if (object instanceof TdApi.Ok) {
                     promise.resolve("Reaction added successfully");
                 } else {
-                    promise.reject("ADD_REACTION_FAILED", object.toString());
+                    promise.reject("ADD_REACTION_FAILED", gson.toJson(object));
                 }
             });
         } catch (Exception e) {
@@ -1907,19 +1935,24 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
     @ReactMethod
     public void removeMessageReaction(double chatId, double messageId, String emoji, Promise promise) {
         try {
-            TdApi.ReactionType reactionType = new TdApi.ReactionTypeEmoji(emoji);
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(emoji)) {
+                rejectInvalidInput(promise, "emoji must be a non-empty string");
+                return;
+            }
 
             TdApi.RemoveMessageReaction request = new TdApi.RemoveMessageReaction(
                     (long) chatId,
                     (long) messageId,
-                    reactionType
+                    new TdApi.ReactionTypeEmoji(emoji)
             );
 
-            client.send(request, object -> {
+            sendRequest(c, request, promise, object -> {
                 if (object instanceof TdApi.Ok) {
                     promise.resolve("Reaction removed successfully");
                 } else {
-                    promise.reject("REMOVE_REACTION_FAILED", object.toString());
+                    promise.reject("REMOVE_REACTION_FAILED", gson.toJson(object));
                 }
             });
         } catch (Exception e) {
@@ -1931,45 +1964,61 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
 
     // =================================== Helpers ========================================
 
-    private void setTdLibParameters(ReadableMap parameters, Promise promise) {
-        try {
-            TdApi.SetTdlibParameters tdlibParameters = new TdApi.SetTdlibParameters();
-            tdlibParameters.databaseDirectory = getReactApplicationContext().getFilesDir().getAbsolutePath() + "/tdlib";
-            tdlibParameters.useMessageDatabase = true;
-            tdlibParameters.useSecretChats = true;
-            tdlibParameters.apiId = parameters.getInt("api_id");
-            tdlibParameters.apiHash = parameters.getString("api_hash");
-            tdlibParameters.systemLanguageCode = parameters.hasKey("system_language_code")
-                ? parameters.getString("system_language_code")
-                : "en";
-            tdlibParameters.deviceModel = parameters.hasKey("device_model")
-                ? parameters.getString("device_model")
-                : "React Native";
-            tdlibParameters.systemVersion = parameters.hasKey("system_version")
-                ? parameters.getString("system_version")
-                : "1.0";
-            tdlibParameters.applicationVersion = parameters.hasKey("application_version")
-                ? parameters.getString("application_version")
-                : "1.0";
-            tdlibParameters.useFileDatabase = true;
-            tdlibParameters.useTestDc = parameters.hasKey("use_test_dc")
-                && !parameters.isNull("use_test_dc")
-                && parameters.getBoolean("use_test_dc");
-
-            client.send(tdlibParameters, new Client.ResultHandler() {
-                @Override
-                public void onResult(TdApi.Object object) {
-                    if (object instanceof TdApi.Ok) {
-                        promise.resolve("TDLib parameters set successfully");
-                    } else if (object instanceof TdApi.Error) {
-                        TdApi.Error error = (TdApi.Error) object;
-                        promise.reject("TDLIB_PARAMS_ERROR", error.message);
-                    }
-                }
-            });
-        } catch (Exception e) {
-            promise.reject("TDLIB_PARAMS_EXCEPTION", e.getMessage());
+    // Throws IllegalArgumentException for missing or malformed input.
+    private TdApi.SetTdlibParameters buildTdlibParameters(ReadableMap parameters) {
+        if (parameters == null) {
+            throw new IllegalArgumentException("parameters must be an object");
         }
+        String apiId = readString(parameters, "api_id");
+        String apiHash = readString(parameters, "api_hash");
+        if (isEmpty(apiId) || isEmpty(apiHash)) {
+            throw new IllegalArgumentException("api_id and api_hash must be provided");
+        }
+
+        TdApi.SetTdlibParameters tdlibParameters = new TdApi.SetTdlibParameters();
+        try {
+            // apiId is an int here. iOS passes the string on and TDLib
+            // rejects a non-number; Java has to reject it before sending.
+            tdlibParameters.apiId = Integer.parseInt(apiId.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("api_id must be an integer");
+        }
+        tdlibParameters.apiHash = apiHash;
+        tdlibParameters.databaseDirectory = getReactApplicationContext().getFilesDir().getAbsolutePath() + "/tdlib";
+        tdlibParameters.useMessageDatabase = true;
+        tdlibParameters.useSecretChats = true;
+        tdlibParameters.systemLanguageCode = optString(parameters, "system_language_code", "en");
+        tdlibParameters.deviceModel = optString(parameters, "device_model", "React Native");
+        tdlibParameters.systemVersion = optString(parameters, "system_version", "1.0");
+        tdlibParameters.applicationVersion = optString(parameters, "application_version", "1.0");
+        tdlibParameters.useFileDatabase = true;
+        tdlibParameters.useTestDc = readBoolean(parameters, "use_test_dc");
+        return tdlibParameters;
+    }
+
+    // A non-empty string, else `fallback`, as iOS TdLibNonEmptyString ?: default.
+    private static String optString(ReadableMap map, String key, String fallback) {
+        if (!map.hasKey(key) || map.isNull(key) || map.getType(key) != ReadableType.String) {
+            return fallback;
+        }
+        String value = map.getString(key);
+        return isEmpty(value) ? fallback : value;
+    }
+
+    // A boolean or a number, like iOS boolValue on an NSNumber; anything
+    // else is false, as on iOS.
+    private static boolean readBoolean(ReadableMap map, String key) {
+        if (!map.hasKey(key) || map.isNull(key)) {
+            return false;
+        }
+        ReadableType type = map.getType(key);
+        if (type == ReadableType.Boolean) {
+            return map.getBoolean(key);
+        }
+        if (type == ReadableType.Number) {
+            return map.getDouble(key) != 0;
+        }
+        return false;
     }
 
     private TdApi.Function convertMapToFunction(Map<String, Object> requestMap) throws Exception {
