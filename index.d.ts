@@ -32,6 +32,36 @@ declare module "react-native-tdlib" {
      * login code XXXXX. Defaults to false.
      */
     use_test_dc?: boolean;
+    /**
+     * Directory of the TDLib database. Omit or "" for the default: "tdlib"
+     * in the app's Documents directory on iOS and in its files directory on
+     * Android. A new directory starts a new, logged-out database.
+     */
+    database_directory?: string;
+    /** Directory for downloaded and uploaded files; "" (default) uses database_directory. */
+    files_directory?: string;
+    /**
+     * Database encryption key as a base64 string; "" (default) for none.
+     * Keep it in the OS keychain. A key that does not match the existing
+     * database rejects with code "401"; a string that is not base64
+     * rejects INVALID_INPUT. Change it later with invoke
+     * setDatabaseEncryptionKey.
+     */
+    database_encryption_key?: string;
+    /** Keep file information between restarts. Defaults to true. */
+    use_file_database?: boolean;
+    /**
+     * Keep users, groups, supergroups and secret chats between restarts.
+     * Defaults to false, but use_message_database implies it.
+     */
+    use_chat_info_database?: boolean;
+    /**
+     * Keep chats and messages between restarts. Defaults to true;
+     * searchChatMessages needs it.
+     */
+    use_message_database?: boolean;
+    /** Support secret chats. Defaults to true. */
+    use_secret_chats?: boolean;
   }
 
   /** Options shared by sendPhoto, sendVideo, sendDocument and sendVoiceNote. */
@@ -73,6 +103,29 @@ declare module "react-native-tdlib" {
   export interface SendVoiceNoteOptions extends SendMediaOptions {
     /** Duration in seconds. No waveform is sent. */
     duration?: number;
+  }
+
+  /** Media kinds sendMessageAlbum accepts. */
+  export type AlbumItemType = "photo" | "video" | "document" | "audio";
+
+  /** One message of an album. */
+  export interface AlbumItem {
+    type: AlbumItemType;
+    /** Local file path, as for sendPhoto. */
+    path: string;
+    /** Plain-text caption of this item; entities are not parsed. */
+    caption?: string;
+    /** Width in pixels; photo and video. */
+    width?: number;
+    /** Height in pixels; photo and video. */
+    height?: number;
+    /** Duration in seconds; video and audio. */
+    duration?: number;
+  }
+
+  export interface SendMessageAlbumOptions {
+    /** Message in the same chat to reply to; 0 or omitted for none. */
+    replyToMessageId?: number;
   }
 
   export interface ForwardMessagesOptions {
@@ -178,6 +231,49 @@ declare module "react-native-tdlib" {
      * INVALID_INPUT. Without it Telegram picks the color.
      */
     iconColor?: ForumTopicIconColor;
+  }
+
+  /** Kinds of members getSupergroupMembers returns. */
+  export type SupergroupMembersFilterName =
+    | "recent"
+    | "contacts"
+    | "administrators"
+    | "search"
+    | "restricted"
+    | "banned"
+    | "mention"
+    | "bots";
+
+  export interface GetSupergroupMembersOptions {
+    /**
+     * Defaults to "recent". "restricted" and "banned" need administrator
+     * rights. An unknown name rejects INVALID_INPUT.
+     */
+    filter?: SupergroupMembersFilterName;
+    /**
+     * Search text for the contacts, search, restricted, banned and mention
+     * filters; ignored by the others. Defaults to "".
+     */
+    query?: string;
+    /** Number of members to skip. Defaults to 0. */
+    offset?: number;
+    /** 1 to 200, default 200. */
+    limit?: number;
+  }
+
+  export interface GetMessageLinkOptions {
+    /**
+     * Start the linked video or audio at this second. Defaults to 0 (from
+     * the start).
+     */
+    mediaTimestamp?: number;
+    /** Link the whole media album. Defaults to false. */
+    forAlbum?: boolean;
+    /**
+     * Link the message as a channel post comment, in a message thread or in
+     * a forum topic. Defaults to false.
+     */
+    inMessageThread?: boolean;
   }
 
   export interface DownloadFileOptions {
@@ -370,6 +466,31 @@ declare module "react-native-tdlib" {
   export function createPrivateChat(userId: number): Promise<string>;
   export function getChatMember(chatId: number, userId: number): Promise<TdRawResult>;
   export function getSupergroup(supergroupId: number): Promise<TdRawResult>;
+  /**
+   * Administrators of a basic group, supergroup or channel with their custom
+   * titles. Resolves with the ChatAdministrators JSON.
+   */
+  export function getChatAdministrators(chatId: number): Promise<string>;
+  /**
+   * Members of a supergroup or channel. `supergroupId` is the supergroup id
+   * (chat.type.supergroup_id), not the chat id, as for getSupergroup. Needs
+   * supergroupFullInfo.can_get_members. Resolves with the ChatMembers JSON;
+   * page with options.offset.
+   */
+  export function getSupergroupMembers(
+    supergroupId: number,
+    options?: GetSupergroupMembersOptions,
+  ): Promise<string>;
+  /**
+   * Mute a chat for `muteForSeconds` seconds; 0 unmutes. TDLib treats more
+   * than 366 days as forever. Reads the chat's current notification
+   * settings with getChat and changes only the mute duration: a custom
+   * sound, preview, story and mention settings stay as they were. Resolves
+   * true. Rejects INVALID_INPUT unless `muteForSeconds` is a finite
+   * number >= 0, and with the TDLib error code if getChat or
+   * setChatNotificationSettings fails (for example an unknown chat).
+   */
+  export function muteChat(chatId: number, muteForSeconds: number): Promise<boolean>;
 
   // ==================== Message Operations ====================
 
@@ -453,6 +574,18 @@ declare module "react-native-tdlib" {
     options?: SendVoiceNoteOptions,
   ): Promise<string>;
   /**
+   * Send 2 to 10 local files as one album. Photos and videos can be mixed;
+   * documents and audio can only be grouped with their own kind (TDLib
+   * rejects other mixes with a TDLib error). Resolves with the Messages
+   * JSON; like sendPhoto, the messages are still being sent. Rejects
+   * INVALID_INPUT when `items` is not an array of 2 to 10 valid items.
+   */
+  export function sendMessageAlbum(
+    chatId: number,
+    items: AlbumItem[],
+    options?: SendMessageAlbumOptions,
+  ): Promise<string>;
+  /**
    * Replace the text of a text message with plain, non-empty `text`.
    * Resolves with the edited Message JSON.
    */
@@ -506,6 +639,23 @@ declare module "react-native-tdlib" {
     query: string,
     options?: SearchChatMessagesOptions,
   ): Promise<string>;
+
+  /**
+   * HTTPS link to a message in a supergroup or channel. Needs
+   * messageProperties.can_get_link. Resolves with the MessageLink JSON
+   * (`link`, `is_public`).
+   */
+  export function getMessageLink(
+    chatId: number,
+    messageId: number,
+    options?: GetMessageLinkOptions,
+  ): Promise<string>;
+  /**
+   * Resolve a t.me message link. Resolves with the MessageLinkInfo JSON
+   * (`chat_id`, `message`, `media_timestamp`, `for_album`, ...). Rejects
+   * INVALID_INPUT for an empty `url`.
+   */
+  export function getMessageLinkInfo(url: string): Promise<string>;
 
   // ==================== Forum Topics ====================
 
@@ -645,6 +795,9 @@ declare module "react-native-tdlib" {
     createPrivateChat: typeof createPrivateChat;
     getChatMember: typeof getChatMember;
     getSupergroup: typeof getSupergroup;
+    getChatAdministrators: typeof getChatAdministrators;
+    getSupergroupMembers: typeof getSupergroupMembers;
+    muteChat: typeof muteChat;
 
     getMessage: typeof getMessage;
     getChatHistory: typeof getChatHistory;
@@ -659,6 +812,7 @@ declare module "react-native-tdlib" {
     sendVideo: typeof sendVideo;
     sendDocument: typeof sendDocument;
     sendVoiceNote: typeof sendVoiceNote;
+    sendMessageAlbum: typeof sendMessageAlbum;
     editMessageText: typeof editMessageText;
     editMessageCaption: typeof editMessageCaption;
     forwardMessages: typeof forwardMessages;
@@ -666,6 +820,8 @@ declare module "react-native-tdlib" {
     unpinChatMessage: typeof unpinChatMessage;
     sendChatAction: typeof sendChatAction;
     searchChatMessages: typeof searchChatMessages;
+    getMessageLink: typeof getMessageLink;
+    getMessageLinkInfo: typeof getMessageLinkInfo;
 
     getForumTopics: typeof getForumTopics;
     getForumTopicHistory: typeof getForumTopicHistory;

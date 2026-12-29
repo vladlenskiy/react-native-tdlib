@@ -37,9 +37,12 @@ describe('TurboModule spec', () => {
     'sendVideo',
     'sendDocument',
     'sendVoiceNote',
+    'sendMessageAlbum',
     'forwardMessages',
     'pinChatMessage',
     'searchChatMessages',
+    'getMessageLink',
+    'getSupergroupMembers',
     'getForumTopics',
     'getForumTopicHistory',
     'createForumTopic',
@@ -48,5 +51,11 @@ describe('TurboModule spec', () => {
     const match = specBody.match(new RegExp(`^\\s+${name}\\(([^)]*)\\)`, 'm'));
     expect(match).not.toBeNull();
     expect(match[1].replace(/\s+/g, ' ').trim()).toMatch(/options: UnsafeObject,?$/);
+  });
+
+  // index.js passes an array here, never anything else.
+  it('declares sendMessageAlbum items as an array of objects', () => {
+    const match = specBody.match(/^\s+sendMessageAlbum\(([^)]*)\)/m);
+    expect(match[1]).toMatch(/items: ReadonlyArray<UnsafeObject>/);
   });
 });

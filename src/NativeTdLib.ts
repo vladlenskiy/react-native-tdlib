@@ -32,6 +32,12 @@ export interface Spec extends TurboModule {
   createPrivateChat(userId: number): Promise<UnsafeObject>;
   getChatMember(chatId: number, userId: number): Promise<UnsafeObject>;
   getSupergroup(supergroupId: number): Promise<UnsafeObject>;
+  getChatAdministrators(chatId: number): Promise<UnsafeObject>;
+  getSupergroupMembers(
+    supergroupId: number,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  muteChat(chatId: number, muteForSeconds: number): Promise<UnsafeObject>;
   loadChats(limit: Int32): Promise<UnsafeObject>;
   getChats(limit: Int32): Promise<UnsafeObject>;
 
@@ -96,6 +102,11 @@ export interface Spec extends TurboModule {
     path: string,
     options: UnsafeObject,
   ): Promise<UnsafeObject>;
+  sendMessageAlbum(
+    chatId: number,
+    items: ReadonlyArray<UnsafeObject>,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
   editMessageText(
     chatId: number,
     messageId: number,
@@ -124,6 +135,12 @@ export interface Spec extends TurboModule {
     query: string,
     options: UnsafeObject,
   ): Promise<UnsafeObject>;
+  getMessageLink(
+    chatId: number,
+    messageId: number,
+    options: UnsafeObject,
+  ): Promise<UnsafeObject>;
+  getMessageLinkInfo(url: string): Promise<UnsafeObject>;
 
   // Forum topics
   getForumTopics(chatId: number, options: UnsafeObject): Promise<UnsafeObject>;
