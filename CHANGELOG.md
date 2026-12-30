@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.2.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v3.1.0...v3.2.0) (2026-12-30)
+
+### Features
+
+* add sendMessageAlbum, getChatAdministrators, getSupergroupMembers, getMessageLink, getMessageLinkInfo and muteChat ([c98b384](https://github.com/vladlenskiy/react-native-tdlib/commit/c98b3847f8c460b53155857ccca61fed7aade990))
+* **android:** add albums, chat members, message links, muteChat and startTdLib options ([bed5e91](https://github.com/vladlenskiy/react-native-tdlib/commit/bed5e91bc232aee97d9a7ea583eea283c202a08d))
+* **ios:** add albums, chat members, message links, muteChat and startTdLib options ([14b03e5](https://github.com/vladlenskiy/react-native-tdlib/commit/14b03e510062627a15f56371b59bc3b366b5b3f2))
+
 ## [3.1.0](https://github.com/vladlenskiy/react-native-tdlib/compare/v3.0.0...v3.1.0) (2026-12-29)
 
 ### Features
