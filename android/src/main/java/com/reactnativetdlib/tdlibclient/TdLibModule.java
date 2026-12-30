@@ -399,34 +399,48 @@ public class TdLibModule extends NativeTdLibSpec {
 
     // Null when missing.
     private static String optionString(ReadableMap options, String key) {
-        if (isMissing(options, key)) {
-            return null;
-        }
-        if (options.getType(key) != ReadableType.String) {
-            throw new InvalidOptionException("options." + key + " must be a string");
-        }
-        return options.getString(key);
+        return fieldString(options, "options.", key);
     }
 
     private static double optionNumber(ReadableMap options, String key, double fallback) {
-        if (isMissing(options, key)) {
+        return fieldNumber(options, "options.", key, fallback);
+    }
+
+    private static boolean optionBoolean(ReadableMap options, String key, boolean fallback) {
+        return fieldBoolean(options, "options.", key, fallback);
+    }
+
+    // The same rules for any object; `prefix` names it in the message, such
+    // as "options." or "items[0].".
+    private static String fieldString(ReadableMap map, String prefix, String key) {
+        if (isMissing(map, key)) {
+            return null;
+        }
+        if (map.getType(key) != ReadableType.String) {
+            throw new InvalidOptionException(prefix + key + " must be a string");
+        }
+        return map.getString(key);
+    }
+
+    private static double fieldNumber(ReadableMap map, String prefix, String key, double fallback) {
+        if (isMissing(map, key)) {
             return fallback;
         }
-        double value = options.getType(key) == ReadableType.Number ? options.getDouble(key) : Double.NaN;
+        double value = map.getType(key) == ReadableType.Number ? map.getDouble(key) : Double.NaN;
         if (Double.isNaN(value) || Double.isInfinite(value)) {
-            throw new InvalidOptionException("options." + key + " must be a number");
+            throw new InvalidOptionException(prefix + key + " must be a number");
         }
         return value;
     }
 
-    private static boolean optionBoolean(ReadableMap options, String key, boolean fallback) {
-        if (isMissing(options, key)) {
+    private static boolean fieldBoolean(ReadableMap map, String prefix, String key, boolean fallback) {
+        if (isMissing(map, key)) {
             return fallback;
         }
-        if (options.getType(key) != ReadableType.Boolean) {
-            throw new InvalidOptionException("options." + key + " must be a boolean");
+        if (map.getType(key) != ReadableType.Boolean) {
+            throw new InvalidOptionException(prefix + key + " must be a boolean");
         }
-        return options.getBoolean(key);
+        return map.getBoolean(key);
     }
 
     // options.limit clamped to 1..max.
@@ -2646,6 +2660,281 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
         }
     }
 
+    // ==================== Albums, members, links, notifications ====================
+
+    private static final String ALBUM_ITEM_TYPES = "photo, video, document, audio";
+
+    // An album item as sendPhoto, sendVideo and sendDocument build their
+    // content. Throws InvalidOptionException for a malformed item.
+    private static TdApi.InputMessageContent albumItem(ReadableArray items, int i) {
+        String prefix = "items[" + i + "].";
+        if (items.getType(i) != ReadableType.Map) {
+            throw new InvalidOptionException("items[" + i + "] must be an object");
+        }
+        ReadableMap item = items.getMap(i);
+        String type = isMissing(item, "type") || item.getType("type") != ReadableType.String
+            ? null : item.getString("type");
+        // Type first, then path, then the rest: same order as iOS.
+        if (type == null || !(type.equals("photo") || type.equals("video")
+                || type.equals("document") || type.equals("audio"))) {
+            throw new InvalidOptionException(prefix + "type must be one of: " + ALBUM_ITEM_TYPES);
+        }
+        String path =isMissing(item, "path") || item.getType("path") != ReadableType.String
+            ? null : item.getString("path");
+        if (isEmpty(path)) {
+            throw new InvalidOptionException(prefix + "path must be a non-empty string");
+        }
+        TdApi.FormattedText caption = plainText(fieldString(item, prefix, "caption"));
+        int width = (int) fieldNumber(item, prefix, "width", 0);
+        int height = (int) fieldNumber(item, prefix, "height", 0);
+        int duration = (int) fieldNumber(item, prefix, "duration", 0);
+        TdApi.InputFile file = new TdApi.InputFileLocal(path);
+
+        switch (type) {
+            case "photo":
+                return new TdApi.InputMessagePhoto(
+                    new TdApi.InputPhoto(
+                        file,
+                        null,       // thumbnail
+                        null,       // video (live photo)
+                        new int[0], // addedStickerFileIds
+                        width,
+                        height
+                    ),
+                    caption,
+                    false,  // showCaptionAboveMedia
+                    null,   // selfDestructType
+                    false   // hasSpoiler
+                );
+            case "video":
+                return new TdApi.InputMessageVideo(
+                    new TdApi.InputVideo(
+                        file,
+                        null,       // thumbnail
+                        null,       // cover
+                        0,          // startTimestamp
+                        new int[0], // addedStickerFileIds
+                        duration,
+                        width,
+                        height,
+                        false       // supportsStreaming
+                    ),
+                    caption,
+                    false,  // showCaptionAboveMedia
+                    null,   // selfDestructType
+                    false   // hasSpoiler
+                );
+            case "document":
+                return new TdApi.InputMessageDocument(
+                    new TdApi.InputDocument(
+                        file,
+                        null,   // thumbnail
+                        false   // disableContentTypeDetection
+                    ),
+                    caption
+                );
+            case "audio":
+                return new TdApi.InputMessageAudio(
+                    new TdApi.InputAudio(
+                        file,
+                        null,   // albumCoverThumbnail
+                        duration,
+                        "",     // title: TDLib reads it from the file
+                        ""      // performer
+                    ),
+                    caption
+                );
+            default: // unreachable: type is checked above
+                throw new InvalidOptionException(prefix + "type must be one of: " + ALBUM_ITEM_TYPES);
+        }
+    }
+
+    // TDLib itself rejects documents or audio mixed with other kinds.
+    @Override
+    @ReactMethod
+    public void sendMessageAlbum(double chatId, ReadableArray items, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (items == null || items.size() < 2 || items.size() > 10) {
+                rejectInvalidInput(promise, "items must be an array of 2 to 10 objects");
+                return;
+            }
+            TdApi.InputMessageContent[] contents = new TdApi.InputMessageContent[items.size()];
+            for (int i = 0; i < contents.length; i++) {
+                contents[i] = albumItem(items, i);
+            }
+
+            TdApi.SendMessageAlbum request = new TdApi.SendMessageAlbum(
+                (long) chatId,
+                null,   // topicId
+                replyToMessage(optionNumber(options, "replyToMessageId", 0)),
+                defaultSendOptions(),
+                contents
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("SEND_MESSAGE_ALBUM_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void getChatAdministrators(double chatId, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            sendRequest(c, new TdApi.GetChatAdministrators((long) chatId), promise, resolveJson(promise));
+        } catch (Exception e) {
+            promise.reject("GET_CHAT_ADMINISTRATORS_EXCEPTION", e.getMessage());
+        }
+    }
+
+    private static final String SUPERGROUP_MEMBERS_FILTER_NAMES =
+        "recent, contacts, administrators, search, restricted, banned, mention, bots";
+
+    // Null for an unknown name. Filters without a query ignore it.
+    private static TdApi.SupergroupMembersFilter supergroupMembersFilter(String name, String query) {
+        switch (name) {
+            case "recent": return new TdApi.SupergroupMembersFilterRecent();
+            case "contacts": return new TdApi.SupergroupMembersFilterContacts(query);
+            case "administrators": return new TdApi.SupergroupMembersFilterAdministrators();
+            case "search": return new TdApi.SupergroupMembersFilterSearch(query);
+            case "restricted": return new TdApi.SupergroupMembersFilterRestricted(query);
+            case "banned": return new TdApi.SupergroupMembersFilterBanned(query);
+            case "mention": return new TdApi.SupergroupMembersFilterMention(query, null); // topicId: none
+            case "bots": return new TdApi.SupergroupMembersFilterBots();
+            default: return null;
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void getSupergroupMembers(double supergroupId, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            String filterName = optionString(options, "filter");
+            String query = optionString(options, "query");
+            int offset = (int) optionNumber(options, "offset", 0);
+            int limit = optionLimit(options, 200, 200);
+            TdApi.SupergroupMembersFilter filter = supergroupMembersFilter(
+                filterName != null ? filterName : "recent",
+                query != null ? query : ""
+            );
+            if (filter == null) {
+                rejectInvalidInput(promise, "options.filter must be one of: " + SUPERGROUP_MEMBERS_FILTER_NAMES);
+                return;
+            }
+
+            TdApi.GetSupergroupMembers request = new TdApi.GetSupergroupMembers(
+                (long) supergroupId,
+                filter,
+                offset,
+                limit
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("GET_SUPERGROUP_MEMBERS_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void getMessageLink(double chatId, double messageId, ReadableMap options, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+
+            TdApi.GetMessageLink request = new TdApi.GetMessageLink(
+                (long) chatId,
+                (long) messageId,
+                (int) optionNumber(options, "mediaTimestamp", 0),
+                0,      // checklistTaskId
+                "",     // pollOptionId
+                optionBoolean(options, "forAlbum", false),
+                optionBoolean(options, "inMessageThread", false)
+            );
+            sendRequest(c, request, promise, resolveJson(promise));
+        } catch (InvalidOptionException e) {
+            rejectInvalidInput(promise, e.getMessage());
+        } catch (Exception e) {
+            promise.reject("GET_MESSAGE_LINK_EXCEPTION", e.getMessage());
+        }
+    }
+
+    @Override
+    @ReactMethod
+    public void getMessageLinkInfo(String url, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (isEmpty(url)) {
+                rejectInvalidInput(promise, "url must be a non-empty string");
+                return;
+            }
+
+            sendRequest(c, new TdApi.GetMessageLinkInfo(url), promise, resolveJson(promise));
+        } catch (Exception e) {
+            promise.reject("GET_MESSAGE_LINK_INFO_EXCEPTION", e.getMessage());
+        }
+    }
+
+    // Changes only the mute time: reads the chat's current notification
+    // settings and keeps every other field as it is.
+    // 0 unmutes; TDLib treats more than 366 days as forever.
+    @Override
+    @ReactMethod
+    public void muteChat(double chatId, double muteForSeconds, Promise promise) {
+        try {
+            Client c = requireClient(promise);
+            if (c == null) return;
+            if (Double.isNaN(muteForSeconds) || Double.isInfinite(muteForSeconds) || muteForSeconds < 0) {
+                rejectInvalidInput(promise, "muteForSeconds must be a finite number >= 0");
+                return;
+            }
+            long chatIdLong = (long) chatId;
+            int muteFor = (int) muteForSeconds; // saturates at int32 max
+
+            sendRequest(c, new TdApi.GetChat(chatIdLong), promise, object -> {
+                TdApi.ChatNotificationSettings current = object instanceof TdApi.Chat
+                    ? ((TdApi.Chat) object).notificationSettings
+                    : null;
+                if (current == null) {
+                    promise.reject("MUTE_CHAT_EXCEPTION", "Chat has no notification settings");
+                    return;
+                }
+                TdApi.ChatNotificationSettings settings = new TdApi.ChatNotificationSettings(
+                    false,  // useDefaultMuteFor
+                    muteFor,
+                    current.useDefaultSound,
+                    current.soundId,
+                    current.useDefaultShowPreview,
+                    current.showPreview,
+                    current.useDefaultMuteStories,
+                    current.muteStories,
+                    current.useDefaultStorySound,
+                    current.storySoundId,
+                    current.useDefaultShowStoryPoster,
+                    current.showStoryPoster,
+                    current.useDefaultDisablePinnedMessageNotifications,
+                    current.disablePinnedMessageNotifications,
+                    current.useDefaultDisableMentionNotifications,
+                    current.disableMentionNotifications
+                );
+                sendRequest(c, new TdApi.SetChatNotificationSettings(chatIdLong, settings), promise,
+                    result -> promise.resolve(true));
+            });
+        } catch (Exception e) {
+            promise.reject("MUTE_CHAT_EXCEPTION", e.getMessage());
+        }
+    }
+
     // =================================== Helpers ========================================
 
     // Throws IllegalArgumentException for missing or malformed input.
@@ -2668,14 +2957,34 @@ public void addComment(double chatId, double threadId, double replyToMessageId, 
             throw new IllegalArgumentException("api_id must be an integer");
         }
         tdlibParameters.apiHash = apiHash;
-        tdlibParameters.databaseDirectory = getReactApplicationContext().getFilesDir().getAbsolutePath() + "/tdlib";
-        tdlibParameters.useMessageDatabase = true;
-        tdlibParameters.useSecretChats = true;
+        // Optional storage parameters, as on iOS. Absent ones keep the old
+        // defaults and an empty database_directory means the default too.
+        // A wrong type throws InvalidOptionException: INVALID_INPUT.
+        String databaseDirectory = fieldString(parameters, "", "database_directory");
+        tdlibParameters.databaseDirectory = isEmpty(databaseDirectory)
+            ? getReactApplicationContext().getFilesDir().getAbsolutePath() + "/tdlib"
+            : databaseDirectory;
+        String filesDirectory = fieldString(parameters, "", "files_directory");
+        if (filesDirectory != null) {
+            tdlibParameters.filesDirectory = filesDirectory;
+        }
+        String encryptionKey = fieldString(parameters, "", "database_encryption_key");
+        if (encryptionKey != null) {
+            byte[] key = TdLibJson.decodeBase64(encryptionKey);
+            if (key == null) {
+                throw new InvalidOptionException("database_encryption_key must be a base64 string");
+            }
+            tdlibParameters.databaseEncryptionKey = key;
+        }
+        tdlibParameters.useFileDatabase = fieldBoolean(parameters, "", "use_file_database", true);
+        tdlibParameters.useChatInfoDatabase =
+            fieldBoolean(parameters, "", "use_chat_info_database", false);
+        tdlibParameters.useMessageDatabase = fieldBoolean(parameters, "", "use_message_database", true);
+        tdlibParameters.useSecretChats = fieldBoolean(parameters, "", "use_secret_chats", true);
         tdlibParameters.systemLanguageCode = optString(parameters, "system_language_code", "en");
         tdlibParameters.deviceModel = optString(parameters, "device_model", "React Native");
         tdlibParameters.systemVersion = optString(parameters, "system_version", "1.0");
         tdlibParameters.applicationVersion = optString(parameters, "application_version", "1.0");
-        tdlibParameters.useFileDatabase = true;
         tdlibParameters.useTestDc = readBoolean(parameters, "use_test_dc");
         return tdlibParameters;
     }

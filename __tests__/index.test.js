@@ -24,6 +24,9 @@ const mockMethods = {
   createPrivateChat: jest.fn(),
   getChatMember: jest.fn(),
   getSupergroup: jest.fn(),
+  getChatAdministrators: jest.fn(),
+  getSupergroupMembers: jest.fn(),
+  muteChat: jest.fn(),
   loadChats: jest.fn(),
   getChats: jest.fn(),
   getMessage: jest.fn(),
@@ -39,6 +42,7 @@ const mockMethods = {
   sendVideo: jest.fn(),
   sendDocument: jest.fn(),
   sendVoiceNote: jest.fn(),
+  sendMessageAlbum: jest.fn(),
   editMessageText: jest.fn(),
   editMessageCaption: jest.fn(),
   forwardMessages: jest.fn(),
@@ -46,6 +50,8 @@ const mockMethods = {
   unpinChatMessage: jest.fn(),
   sendChatAction: jest.fn(),
   searchChatMessages: jest.fn(),
+  getMessageLink: jest.fn(),
+  getMessageLinkInfo: jest.fn(),
   getForumTopics: jest.fn(),
   getForumTopicHistory: jest.fn(),
   createForumTopic: jest.fn(),
@@ -102,8 +108,8 @@ describe('react-native-tdlib', () => {
   });
 
   describe('method count', () => {
-    it('exports exactly 69 methods', () => {
-      expect(Object.keys(TdLib)).toHaveLength(69);
+    it('exports exactly 75 methods', () => {
+      expect(Object.keys(TdLib)).toHaveLength(75);
     });
   });
 
@@ -161,6 +167,23 @@ describe('react-native-tdlib', () => {
       const params = { api_id: 12345, api_hash: 'test_hash' };
       TdLib.startTdLib(params);
       expect(mockMethods.startTdLib).toHaveBeenCalledWith(params);
+    });
+
+    it('passes the optional storage parameters of startTdLib through unchanged', () => {
+      const params = {
+        api_id: 12345,
+        api_hash: 'test_hash',
+        database_directory: '/data/tdlib',
+        files_directory: '/data/tdlib-files',
+        database_encryption_key: 'c2VjcmV0LWtleQ==',
+        use_file_database: true,
+        use_chat_info_database: true,
+        use_message_database: false,
+        use_secret_chats: false,
+      };
+      TdLib.startTdLib(params);
+      expect(mockMethods.startTdLib).toHaveBeenLastCalledWith(params);
+      expect(mockMethods.startTdLib.mock.lastCall[0]).toBe(params);
     });
 
     it('delegates login with user details', () => {
@@ -480,7 +503,110 @@ describe('messaging methods', () => {
     });
   });
 
+  describe('sendMessageAlbum', () => {
+    const items = [
+      { type: 'photo', path: '/a.jpg', caption: 'One', width: 640, height: 480 },
+      { type: 'video', path: '/b.mp4', duration: 12, width: 1280, height: 720 },
+    ];
+
+    it('passes the items and an empty options object by default', () => {
+      TdLib.sendMessageAlbum(CHAT, items);
+      expect(mockMethods.sendMessageAlbum).toHaveBeenLastCalledWith(CHAT, items, {});
+      expect(mockMethods.sendMessageAlbum.mock.lastCall[1]).toBe(items);
+    });
+
+    it('passes replyToMessageId through', () => {
+      TdLib.sendMessageAlbum(CHAT, items, { replyToMessageId: 42 });
+      expect(mockMethods.sendMessageAlbum).toHaveBeenLastCalledWith(CHAT, items, {
+        replyToMessageId: 42,
+      });
+    });
+
+    it('passes an empty array to native when items is not an array', () => {
+      for (const bad of [undefined, null, 'x', 5, { type: 'photo', path: '/a.jpg' }]) {
+        TdLib.sendMessageAlbum(CHAT, bad);
+        expect(mockMethods.sendMessageAlbum).toHaveBeenLastCalledWith(CHAT, [], {});
+      }
+    });
+
+    it('returns the native promise', async () => {
+      mockMethods.sendMessageAlbum.mockResolvedValueOnce('{"@type":"messages","total_count":2}');
+      await expect(TdLib.sendMessageAlbum(CHAT, items)).resolves.toBe(
+        '{"@type":"messages","total_count":2}',
+      );
+    });
+  });
+
+  describe('chat members', () => {
+    it('delegates getChatAdministrators', () => {
+      TdLib.getChatAdministrators(CHAT);
+      expect(mockMethods.getChatAdministrators).toHaveBeenLastCalledWith(CHAT);
+    });
+
+    it('delegates getSupergroupMembers with an empty options object by default', () => {
+      TdLib.getSupergroupMembers(1234567890);
+      expect(mockMethods.getSupergroupMembers).toHaveBeenLastCalledWith(1234567890, {});
+    });
+
+    it('delegates getSupergroupMembers with options', () => {
+      const options = { filter: 'search', query: 'anna', offset: 200, limit: 50 };
+      TdLib.getSupergroupMembers(1234567890, options);
+      expect(mockMethods.getSupergroupMembers).toHaveBeenLastCalledWith(1234567890, options);
+    });
+  });
+
+  describe('message links', () => {
+    it('delegates getMessageLink with an empty options object by default', () => {
+      TdLib.getMessageLink(CHAT, 55);
+      expect(mockMethods.getMessageLink).toHaveBeenLastCalledWith(CHAT, 55, {});
+    });
+
+    it('delegates getMessageLink with options', () => {
+      const options = { mediaTimestamp: 90, forAlbum: true, inMessageThread: false };
+      TdLib.getMessageLink(CHAT, 55, options);
+      expect(mockMethods.getMessageLink).toHaveBeenLastCalledWith(CHAT, 55, options);
+    });
+
+    it('delegates getMessageLinkInfo with the url', () => {
+      TdLib.getMessageLinkInfo('https://t.me/telegram/1');
+      expect(mockMethods.getMessageLinkInfo).toHaveBeenLastCalledWith('https://t.me/telegram/1');
+    });
+
+    it('passes "" to native when the url is not a string', () => {
+      for (const bad of [undefined, null, 42, {}, new URL('https://t.me/telegram/1')]) {
+        TdLib.getMessageLinkInfo(bad);
+        expect(mockMethods.getMessageLinkInfo).toHaveBeenLastCalledWith('');
+      }
+    });
+  });
+
+  describe('muteChat', () => {
+    it('delegates the mute duration', () => {
+      TdLib.muteChat(CHAT, 3600);
+      expect(mockMethods.muteChat).toHaveBeenLastCalledWith(CHAT, 3600);
+      TdLib.muteChat(CHAT, 0);
+      expect(mockMethods.muteChat).toHaveBeenLastCalledWith(CHAT, 0);
+    });
+
+    it('passes NaN to native when the duration is not a number', () => {
+      for (const bad of [undefined, null, '3600', true, {}]) {
+        TdLib.muteChat(CHAT, bad);
+        expect(mockMethods.muteChat.mock.lastCall[0]).toBe(CHAT);
+        expect(mockMethods.muteChat.mock.lastCall[1]).toBeNaN();
+      }
+    });
+
+    it('returns the native promise', async () => {
+      mockMethods.muteChat.mockResolvedValueOnce(true);
+      await expect(TdLib.muteChat(CHAT, 60)).resolves.toBe(true);
+    });
+  });
+
   describe.each([
+    ['sendMessageAlbum', (o) =>
+      TdLib.sendMessageAlbum(CHAT, [{ type: 'document', path: '/a' }, { type: 'document', path: '/b' }], o)],
+    ['getSupergroupMembers', (o) => TdLib.getSupergroupMembers(1234567890, o)],
+    ['getMessageLink', (o) => TdLib.getMessageLink(CHAT, 55, o)],
     ['forwardMessages', (o) => TdLib.forwardMessages(CHAT, 777, [1], o)],
     ['pinChatMessage', (o) => TdLib.pinChatMessage(CHAT, 55, o)],
     ['searchChatMessages', (o) => TdLib.searchChatMessages(CHAT, 'x', o)],

@@ -1,6 +1,6 @@
 # API Reference
 
-All methods return `Promise`. Legacy methods resolve with a JSON string; newer methods resolve with a typed `{raw: string}` wrapper (`TdRawResult`) and in some cases extra structured fields. The methods added in 3.2.0 resolve with TDLib's result as a JSON string, like `invoke`, or with `true` when TDLib answers `ok`.
+All methods return `Promise`. Legacy methods resolve with a JSON string; newer methods resolve with a typed `{raw: string}` wrapper (`TdRawResult`) and in some cases extra structured fields. The methods added in 3.1.0 and later resolve with TDLib's result as a JSON string, like `invoke`, or with `true` when TDLib answers `ok`.
 
 Methods with an `options` argument take a plain object. It can be left out or `null`, unknown keys are ignored, and a missing or `null` option takes its default. Anything else in its place (a number, a string, an array, a boolean) rejects `INVALID_INPUT` with `options must be an object` and nothing is sent, so `sendPhoto(chatId, path, replyToMessageId)` fails instead of sending without the reply: write `sendPhoto(chatId, path, {replyToMessageId})`.
 
@@ -61,6 +61,13 @@ interface TdLibParameters {
   system_version?: string;
   application_version?: string;
   use_test_dc?: boolean; // Telegram test DCs; numbers 99966XYYYY log in with code XXXXX
+  database_directory?: string;      // default: "tdlib" in Documents (iOS) / files dir (Android)
+  files_directory?: string;         // default "": inside database_directory
+  database_encryption_key?: string; // base64; default "": not encrypted
+  use_file_database?: boolean;      // default true
+  use_chat_info_database?: boolean; // default false (use_message_database implies it)
+  use_message_database?: boolean;   // default true
+  use_secret_chats?: boolean;       // default true
 }
 
 interface UserDetails {
@@ -68,6 +75,12 @@ interface UserDetails {
   phoneNumber: string;
 }
 ```
+
+The storage parameters go to TDLib's `setTdlibParameters`. Left out (or `""` for the directories) they keep the values of earlier versions, so an existing database opens as before. A parameter of the wrong type rejects `INVALID_INPUT`, and so does a `database_encryption_key` that is not base64.
+
+- `database_directory` picks where the database lives. A new directory is a new, empty database: the user logs in again there.
+- `database_encryption_key` encrypts the database. Store the key in the OS keychain; TDLib cannot open the database without it. A key that does not match the database rejects `startTdLib` with code `"401"`. To add, change or remove the key of a running database call `invoke({'@type': 'setDatabaseEncryptionKey', new_encryption_key: base64Key})` (`""` removes it). See the [Cookbook](./cookbook.md#encrypting-the-local-database).
+- `use_message_database: false` keeps no chats or messages between launches, and `searchChatMessages` then finds only what is in memory. `use_message_database` implies `use_chat_info_database`, which implies `use_file_database`.
 
 ## Chats
 
@@ -85,6 +98,20 @@ interface UserDetails {
 | `createPrivateChat` | `(userId: number)` | `Promise<string>` |
 | `getChatMember` | `(chatId: number, userId: number)` | `Promise<TdRawResult>` |
 | `getSupergroup` | `(supergroupId: number)` | `Promise<TdRawResult>` |
+| `getChatAdministrators` | `(chatId)` | `Promise<string>` — `chatAdministrators` JSON: `administrators`, each with `user_id`, `custom_title` and `is_owner`. Basic groups, supergroups and channels. |
+| `getSupergroupMembers` | `(supergroupId, options?)` | `Promise<string>` — `chatMembers` JSON (`total_count`, `members`). See below. |
+| `muteChat` | `(chatId, muteForSeconds)` | `Promise<true>` — mutes the chat's notifications. See below. |
+
+`getSupergroupMembers` takes the **supergroup id**, `chat.type.supergroup_id` of a `chatTypeSupergroup` chat, like `getSupergroup`; a chat id does not work. It needs `supergroupFullInfo.can_get_members` (read it with `invoke({'@type': 'getSupergroupFullInfo', supergroup_id})`). For a basic group, `getBasicGroupFullInfo` lists the members. Options:
+
+| Option | Default | |
+|---|---|---|
+| `filter` | `"recent"` | `recent`, `contacts`, `administrators`, `search`, `restricted`, `banned`, `mention` or `bots`, which map to `supergroupMembersFilter…`. `restricted` and `banned` need administrator rights. Another name rejects `INVALID_INPUT`. |
+| `query` | `""` | Search text for `contacts`, `search`, `restricted`, `banned` and `mention`; the other filters ignore it. |
+| `offset` | `0` | Members to skip. For the next page add the number of members you got. |
+| `limit` | `200` | Clamped to 1..200. TDLib may return fewer. |
+
+`muteChat` mutes the chat for `muteForSeconds` seconds; `0` unmutes it. TDLib treats any value above 366 days (31,622,400 s) as "forever", and larger numbers are clamped to 2^31 − 1. A value that is not a finite number of at least 0 rejects `INVALID_INPUT`. The call reads the chat with `getChat`, copies its `notification_settings`, sets only `use_default_mute_for = false` and `mute_for`, and sends the result with `setChatNotificationSettings`. The other settings (sound, preview, pinned and mention notifications, stories) stay as they were, including a custom per-chat sound. A TDLib error from either request rejects with its numeric code, for example `400` for an unknown chat. Read the current state from `chat.notification_settings.mute_for`.
 
 ## Messages
 
@@ -106,6 +133,8 @@ interface UserDetails {
 | `unpinChatMessage` | `(chatId, messageId)` | `Promise<true>` |
 | `sendChatAction` | `(chatId, action)` | `Promise<true>` — shows an action such as "typing…" to the chat. See below. |
 | `searchChatMessages` | `(chatId, query, options?)` | `Promise<string>` — `foundChatMessages` JSON (`total_count`, `messages`, `next_from_message_id`). See below. |
+| `getMessageLink` | `(chatId, messageId, options?)` | `Promise<string>` — `messageLink` JSON (`link`, `is_public`). Only for messages in supergroups and channels with `messageProperties.can_get_link`; TDLib rejects the others. Works offline. Options below. |
+| `getMessageLinkInfo` | `(url)` | `Promise<string>` — `messageLinkInfo` JSON: `is_public`, `chat_id` (`0` if not found), `topic_id`, `message` (may be `null`), `media_timestamp`, `for_album`. `url` is a message link such as `https://t.me/telegram/1`; an empty or non-string `url` rejects `INVALID_INPUT`. |
 
 `forwardMessages` options:
 
@@ -120,6 +149,14 @@ interface UserDetails {
 |---|---|---|
 | `disableNotification` | `false` | Pin silently. Telegram never notifies in channels and private chats. |
 | `onlyForSelf` | `false` | Pin only for the current user. Private chats only. |
+
+`getMessageLink` options:
+
+| Option | Default | |
+|---|---|---|
+| `mediaTimestamp` | `0` | Start the video or audio of the message (or of its link preview) at this second. |
+| `forAlbum` | `false` | Link the whole album the message belongs to. |
+| `inMessageThread` | `false` | Link the message as a channel post comment, in a message thread or in a forum topic. |
 
 `sendChatAction` takes one of `typing`, `recordingVideo`, `uploadingVideo`, `recordingVoiceNote`, `uploadingVoiceNote`, `uploadingPhoto`, `uploadingDocument`, `choosingSticker`, `choosingLocation`, `choosingContact` or `cancel`, which map to `chatActionTyping` … `chatActionCancel`. The `uploading*` actions are sent with progress 0. Any other name rejects `INVALID_INPUT` with the list of valid names. The action is sent to the whole chat (no forum topic). Telegram shows it for about 5 s, so repeat it while the user keeps typing and send `cancel` when they stop.
 
@@ -140,6 +177,7 @@ interface UserDetails {
 | `sendVideo` | `(chatId, path, options?)` | `Promise<string>` — the `message` JSON. |
 | `sendDocument` | `(chatId, path, options?)` | `Promise<string>` — the `message` JSON. |
 | `sendVoiceNote` | `(chatId, path, options?)` | `Promise<string>` — the `message` JSON. The file must be Opus in an OGG container with one channel, or MP3 or M4A. No waveform is sent. |
+| `sendMessageAlbum` | `(chatId, items, options?)` | `Promise<string>` — `messages` JSON (`total_count`, `messages`), one message per item. See below. |
 
 `path` is a local file path (`inputFileLocal`); an empty or missing `path` rejects `INVALID_INPUT`. **On Android a `content://` URI from a picker is not a path**: copy it to a file in the app's cache first and pass that file's path. A `file://` prefix is not part of the path either.
 
@@ -154,6 +192,18 @@ Like `sendMessage`, these resolve with a message that is still being sent: `send
 | `supportsStreaming` | video | The video can play while it downloads. Default `false`. |
 | `hasSpoiler` | photo, video | Cover the media with a spoiler. Default `false`. |
 | `disableContentTypeDetection` | document | Keep the file a document even when Telegram could show it as media. Default `false`. |
+
+`sendMessageAlbum` sends 2 to 10 files as one album. `items` is an array of objects:
+
+| Field | Items | |
+|---|---|---|
+| `type` | all | `"photo"`, `"video"`, `"document"` or `"audio"`. |
+| `path` | all | Local file path, with the same rules as `sendPhoto`. |
+| `caption` | all | Plain-text caption of this item. |
+| `width`, `height` | photo, video | Size in pixels, if known. |
+| `duration` | video, audio | Length in seconds. |
+
+Photos and videos can be mixed in one album. Documents can only be grouped with documents and audio with audio; TDLib rejects other mixes with a TDLib error. Fewer than 2 or more than 10 items, an unknown `type`, an empty `path` or a field of the wrong type rejects `INVALID_INPUT` and nothing is sent. The only option is `replyToMessageId`. The messages resolve while still being sent, as with `sendPhoto`: each one gets its own `updateMessageSendSucceeded`, and all of them share a `media_album_id`.
 
 ## Forum topics
 

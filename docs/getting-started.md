@@ -35,6 +35,20 @@ await TdLib.startTdLib({
 });
 ```
 
+Only `api_id` and `api_hash` are required. Optional storage parameters, each with the default used when it is left out:
+
+| Parameter | Default | |
+|---|---|---|
+| `database_directory` | `tdlib` in the app's Documents (iOS) or files (Android) directory | Where TDLib keeps its database. A new directory is a fresh, logged-out database. |
+| `files_directory` | `""` | Where TDLib stores downloaded and uploaded files; `""` puts them inside `database_directory`. |
+| `database_encryption_key` | `""` | Base64 key that encrypts the database; `""` for none. See [Encrypting the local database](./cookbook.md#encrypting-the-local-database). |
+| `use_file_database` | `true` | Remember downloaded and uploaded files between launches. |
+| `use_chat_info_database` | `false` | Keep users, groups and channels between launches. `use_message_database` turns it on. |
+| `use_message_database` | `true` | Keep chats and messages between launches. `searchChatMessages` needs it. |
+| `use_secret_chats` | `true` | Support secret chats. |
+
+A parameter of the wrong type, or a key that is not base64, rejects `INVALID_INPUT`.
+
 Calling `startTdLib` again while the client is running resolves `"TDLib already started"` and changes nothing. If an earlier call failed, the next one starts a new client, and a call made during `logout` waits for the old client to close first. TDLib persists state between launches, so a returning user will not be asked to log in again.
 
 ## 4. Subscribe to updates

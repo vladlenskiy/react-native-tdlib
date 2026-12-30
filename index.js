@@ -48,6 +48,18 @@ function withOptions(options, call) {
   return call(options);
 }
 
+// Codegen throws synchronously when a ReadonlyArray argument is not an array.
+// Pass [] instead, which native rejects with INVALID_INPUT (fewer than 2 items).
+function normalizeItems(items) {
+  return Array.isArray(items) ? items : [];
+}
+
+// Codegen throws synchronously when a number argument is not a number. Pass
+// NaN instead, which native rejects with INVALID_INPUT.
+function normalizeNumber(value) {
+  return typeof value === "number" ? value : NaN;
+}
+
 // searchChatMessages takes the filter with or without the prefix, like
 // getChatMessagePosition. The caller's object is not changed.
 function normalizeSearchFilter(opts) {
@@ -85,6 +97,13 @@ export default {
   createPrivateChat: TdLibModule.createPrivateChat,
   getChatMember: TdLibModule.getChatMember,
   getSupergroup: TdLibModule.getSupergroup,
+  getChatAdministrators: TdLibModule.getChatAdministrators,
+  getSupergroupMembers: (supergroupId, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.getSupergroupMembers(supergroupId, opts),
+    ),
+  muteChat: (chatId, muteForSeconds) =>
+    TdLibModule.muteChat(chatId, normalizeNumber(muteForSeconds)),
   loadChats: TdLibModule.loadChats,
   getChats: TdLibModule.getChats,
 
@@ -118,6 +137,10 @@ export default {
     withOptions(options, (opts) =>
       TdLibModule.sendVoiceNote(chatId, path, opts),
     ),
+  sendMessageAlbum: (chatId, items, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.sendMessageAlbum(chatId, normalizeItems(items), opts),
+    ),
   editMessageText: TdLibModule.editMessageText,
   editMessageCaption: TdLibModule.editMessageCaption,
   forwardMessages: (chatId, fromChatId, messageIds, options) =>
@@ -134,6 +157,14 @@ export default {
     withOptions(options, (opts) =>
       TdLibModule.searchChatMessages(chatId, query, normalizeSearchFilter(opts)),
     ),
+  getMessageLink: (chatId, messageId, options) =>
+    withOptions(options, (opts) =>
+      TdLibModule.getMessageLink(chatId, messageId, opts),
+    ),
+  // A non-string url would make codegen throw synchronously on Android;
+  // "" rejects INVALID_INPUT natively.
+  getMessageLinkInfo: (url) =>
+    TdLibModule.getMessageLinkInfo(typeof url === "string" ? url : ""),
 
   // Forum topics
   getForumTopics: (chatId, options) =>

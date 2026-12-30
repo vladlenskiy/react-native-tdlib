@@ -3,7 +3,7 @@
  *
  * Two modes:
  *  - Safe: read-only calls only. Run "Run Safe Tests" to sweep most of the API.
- *  - Destructive: writes (sendMessage, sendPhoto, forwardMessages, addComment, setOption, etc.). Each has its own button.
+ *  - Destructive: writes (sendMessage, sendPhoto, sendMessageAlbum, forwardMessages, muteChat, addComment, setOption, etc.). Each has its own button.
  *
  * Requirements: user must be authenticated on the Auth tab first.
  */
@@ -52,6 +52,8 @@ const safeMethods = [
   'getMessageThreadHistory',
   'getChatMessagePosition',
   'searchChatMessages',
+  'getMessageLink',
+  'getMessageLinkInfo',
   'getForumTopics',
   'getForumTopicHistory',
   'getAddedReactions',
@@ -61,6 +63,8 @@ const safeMethods = [
   'getUsersCompat',
   'getChatMember',
   'getSupergroup',
+  'getChatAdministrators',
+  'getSupergroupMembers',
   'getFile',
   'downloadFile',
   'downloadFileByRemoteId',
@@ -85,12 +89,14 @@ const destructiveMethods = [
   'sendVideo',
   'sendDocument',
   'sendVoiceNote',
+  'sendMessageAlbum',
   'editMessageText',
   'editMessageCaption',
   'forwardMessages',
   'pinChatMessage',
   'unpinChatMessage',
   'sendChatAction',
+  'muteChat',
   'createForumTopic',
   'joinChat',
   'leaveChat',
@@ -409,10 +415,12 @@ const MethodsTestExample: React.FC = () => {
 
       const chatJson = await TdLib.getChat(cid).catch(() => null);
       let supergroupId = 0;
+      let chatType = '';
       if (chatJson) {
         try {
           const chat = JSON.parse(chatJson.raw);
-          if (chat?.type?._ === 'chatTypeSupergroup' || chat?.type?.['@type'] === 'chatTypeSupergroup') {
+          chatType = chat?.type?.['@type'] ?? chat?.type?._ ?? '';
+          if (chatType === 'chatTypeSupergroup') {
             supergroupId = chat.type.supergroup_id ?? chat.type.supergroupId ?? 0;
           }
         } catch {}
@@ -432,6 +440,41 @@ const MethodsTestExample: React.FC = () => {
           message: 'no supergroup chat found; run Destructive/Manual',
         });
       }
+
+      // Administrators exist only in groups and channels.
+      await run(
+        'getChatAdministrators',
+        () => TdLib.getChatAdministrators(cid),
+        chatType === 'chatTypeSupergroup' || chatType === 'chatTypeBasicGroup'
+          ? undefined
+          : {skipReason: 'first chat is not a group or channel'},
+      );
+      // Members need supergroupFullInfo.can_get_members, so this can fail in
+      // channels where the user is not an administrator.
+      await run(
+        'getSupergroupMembers',
+        () => TdLib.getSupergroupMembers(supergroupId, {limit: 10}),
+        supergroupId ? undefined : {skipReason: 'first chat is not a supergroup'},
+      );
+
+      // Message links exist only in supergroups and channels.
+      const linkMessageId = discoveredRef.current.messageId;
+      let messageLink = '';
+      await run(
+        'getMessageLink',
+        async () => {
+          const r = await TdLib.getMessageLink(cid, linkMessageId ?? 0);
+          messageLink = JSON.parse(r)?.link ?? '';
+          return r;
+        },
+        supergroupId && linkMessageId
+          ? undefined
+          : {skipReason: 'needs a message in a supergroup or channel'},
+      );
+      // Falls back to a public post when the chat gave no link.
+      await run('getMessageLinkInfo', () =>
+        TdLib.getMessageLinkInfo(messageLink || 'https://t.me/telegram/1'),
+      );
 
       // Forum topics need a forum supergroup.
       if (forum.isForum) {
@@ -469,6 +512,10 @@ const MethodsTestExample: React.FC = () => {
         'getAddedReactions',
         'getChatMember',
         'getSupergroup',
+        'getChatAdministrators',
+        'getSupergroupMembers',
+        'getMessageLink',
+        'getMessageLinkInfo',
       ];
       chatDependent.forEach(m =>
         setResult(m, {status: 'skip', message: 'no chat discovered'}),
@@ -683,6 +730,34 @@ const MethodsTestExample: React.FC = () => {
     [appendLog, run, sampleChatId, sampleFilePath, testMessageText],
   );
 
+  // Sends the sample file twice as a two-document album.
+  const runSendAlbum = useCallback(async () => {
+    const cid = Number(sampleChatId);
+    const path = sampleFilePath.trim();
+    if (!cid || !path) {
+      appendLog('⚠ set sampleChatId + a local file path first');
+      return;
+    }
+    await run('sendMessageAlbum', () =>
+      TdLib.sendMessageAlbum(cid, [
+        {type: 'document', path, caption: testMessageText},
+        {type: 'document', path},
+      ]),
+    );
+  }, [appendLog, run, sampleChatId, sampleFilePath, testMessageText]);
+
+  const runMute = useCallback(
+    async (seconds: number) => {
+      const cid = Number(sampleChatId);
+      if (!cid) {
+        appendLog('⚠ set sampleChatId first');
+        return;
+      }
+      await run('muteChat', () => TdLib.muteChat(cid, seconds));
+    },
+    [appendLog, run, sampleChatId],
+  );
+
   const runEditText = useCallback(async () => {
     const cid = Number(sampleChatId);
     const mid = Number(sampleMessageId);
@@ -876,12 +951,15 @@ const MethodsTestExample: React.FC = () => {
         <Button title="sendVideo" onPress={() => runSendFile('sendVideo')} />
         <Button title="sendDocument" onPress={() => runSendFile('sendDocument')} />
         <Button title="sendVoiceNote" onPress={() => runSendFile('sendVoiceNote')} />
+        <Button title="sendMessageAlbum (file x2)" onPress={runSendAlbum} />
         <Button title="editMessageText" onPress={runEditText} />
         <Button title="editMessageCaption" onPress={runEditCaption} />
         <Button title="forwardMessages (same chat)" onPress={runForward} />
         <Button title="pinChatMessage" onPress={runPin} />
         <Button title="unpinChatMessage" onPress={runUnpin} />
         <Button title="sendChatAction (typing)" onPress={runChatAction} />
+        <Button title="muteChat (1 h)" onPress={() => runMute(3600)} />
+        <Button title="muteChat (unmute)" onPress={() => runMute(0)} />
         <Button title="createForumTopic" onPress={runCreateTopic} />
         <Button title="joinChat" onPress={runJoinChat} />
         <Button title="leaveChat" onPress={runLeaveChat} />

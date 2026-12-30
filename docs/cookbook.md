@@ -101,6 +101,37 @@ emitter.addListener('tdlib-update', e => {
 
 On Android a document picker returns a `content://` URI, which TDLib cannot read. Copy it into the app's cache first (for example with `react-native-fs` or `expo-file-system`) and pass the copy's path. Strip a `file://` prefix as well.
 
+## Sending an album
+
+`sendMessageAlbum` sends 2 to 10 files as one grouped message:
+
+```ts
+const album = JSON.parse(
+  await TdLib.sendMessageAlbum(chatId, [
+    {type: 'photo', path: '/path/to/1.jpg', caption: 'Day one'},
+    {type: 'photo', path: '/path/to/2.jpg'},
+    {type: 'video', path: '/path/to/3.mp4', duration: 14, width: 1280, height: 720},
+  ]),
+);
+const tempIds = album.messages.map(m => m.id); // one temporary id per item
+```
+
+Photos and videos mix freely. Documents only group with documents and audio only with audio, so a batch upload of files looks like this:
+
+```ts
+// Up to 10 files per album; TDLib rejects albums that mix kinds.
+for (let i = 0; i < paths.length; i += 10) {
+  const batch = paths.slice(i, i + 10).map(path => ({type: 'document', path}));
+  if (batch.length === 1) {
+    await TdLib.sendDocument(chatId, batch[0].path);
+  } else {
+    await TdLib.sendMessageAlbum(chatId, batch);
+  }
+}
+```
+
+Each message of the album gets its own `updateMessageSendSucceeded`, so track them by `old_message_id` as for a single photo.
+
 ## Editing a message
 
 ```ts
@@ -144,6 +175,37 @@ Pass the ids in increasing order, at most 100 per call.
 ```ts
 await TdLib.pinChatMessage(chatId, messageId, {disableNotification: true});
 await TdLib.unpinChatMessage(chatId, messageId);
+```
+
+## Muting a chat
+
+```ts
+await TdLib.muteChat(chatId, 8 * 60 * 60);       // 8 hours
+await TdLib.muteChat(chatId, 366 * 86400 + 1);   // forever: more than 366 days
+await TdLib.muteChat(chatId, 0);                 // unmute
+```
+
+`muteChat` changes only the mute duration and keeps the chat's other notification settings (sound, preview, stories, mentions) as they are. To change those, send the whole `chatNotificationSettings` object with `invoke({'@type': 'setChatNotificationSettings', …})`. The current state is in `chat.notification_settings.mute_for` and arrives in `updateChatNotificationSettings`.
+
+## Message links
+
+```ts
+const {link} = JSON.parse(await TdLib.getMessageLink(chatId, messageId));
+// "https://t.me/somechannel/123", or "https://t.me/c/…" for a private chat
+
+// Start a video at 1:30:
+const timed = JSON.parse(
+  await TdLib.getMessageLink(chatId, videoMessageId, {mediaTimestamp: 90}),
+);
+```
+
+Links exist only for messages in supergroups and channels; check `can_get_link` of `getMessageProperties` first. To open a link someone sent:
+
+```ts
+const info = JSON.parse(await TdLib.getMessageLinkInfo('https://t.me/telegram/1'));
+if (info.chat_id !== 0) {
+  openChat(info.chat_id, info.message?.id); // message is null when TDLib could not load it
+}
 ```
 
 ## Reactions
@@ -288,6 +350,43 @@ async function nextPage() {
 
 `filter` takes the short name (`photoAndVideo`, `url`, `voiceNote`, `pinned`, …) or the full `searchMessagesFilter…` type.
 
+## Group administrators and members
+
+```ts
+const {administrators} = JSON.parse(await TdLib.getChatAdministrators(chatId));
+const ownerId = administrators.find(a => a.is_owner)?.user_id;
+```
+
+`getSupergroupMembers` takes the supergroup id from the chat type, not the chat id:
+
+```ts
+const chat = JSON.parse((await TdLib.getChat(chatId)).raw);
+if (chat.type['@type'] === 'chatTypeSupergroup') {
+  const supergroupId = chat.type.supergroup_id;
+
+  // Page through everyone, 200 at a time.
+  let offset = 0;
+  for (;;) {
+    const page = JSON.parse(
+      await TdLib.getSupergroupMembers(supergroupId, {offset, limit: 200}),
+    );
+    addMembers(page.members); // member_id, status, joined_chat_date, …
+    offset += page.members.length;
+    if (page.members.length === 0 || offset >= page.total_count) break;
+  }
+
+  // Search by name, or list the bots.
+  const found = JSON.parse(
+    await TdLib.getSupergroupMembers(supergroupId, {filter: 'search', query: 'anna'}),
+  );
+  const bots = JSON.parse(
+    await TdLib.getSupergroupMembers(supergroupId, {filter: 'bots'}),
+  );
+}
+```
+
+Telegram returns members only when `supergroupFullInfo.can_get_members` is true, which for channels usually means you are an administrator. For a basic group (`chatTypeBasicGroup`) read `members` of `invoke({'@type': 'getBasicGroupFullInfo', basic_group_id})`.
+
 ## Forum topics
 
 ```ts
@@ -313,6 +412,45 @@ const info = JSON.parse(
 ```
 
 The icon color must be one of `0x6FB9F0`, `0xFFD67E`, `0xCB86DB`, `0x8EEE98`, `0xFF93B2`, `0xFB6F5F`. To write into a topic, pass `info.forum_topic_id` as the `threadId` of `addComment`.
+
+## Encrypting the local database
+
+TDLib keeps chats, messages and the session in a local database. Pass `database_encryption_key` to `startTdLib` to encrypt it. The key is a base64 string; generate 32 random bytes once and keep them in the OS keychain (for example with `react-native-keychain` or `expo-secure-store`):
+
+```ts
+async function getDatabaseKey(): Promise<string> {
+  let key = await loadKeyFromKeychain();      // your secure storage
+  if (!key) {
+    key = toBase64(randomBytes(32));          // e.g. expo-crypto getRandomBytes
+    await saveKeyToKeychain(key);
+  }
+  return key;
+}
+
+await TdLib.startTdLib({
+  api_id: 12345678,
+  api_hash: 'your_api_hash',
+  database_encryption_key: await getDatabaseKey(),
+});
+```
+
+TDLib needs the same key on every launch. A wrong key rejects `startTdLib` with code `"401"`; if the key is lost, the only way out is a new database and a new login: start with a new `database_directory`, or delete the old database directory with a file-system library first. `destroy` cannot help here, because a failed `startTdLib` leaves no client to call it on.
+
+The key passed to `startTdLib` must match the existing database, so an app that already has an unencrypted database keeps starting without a key and encrypts it once:
+
+```ts
+await TdLib.startTdLib({api_id, api_hash}); // no key yet
+await TdLib.invoke({
+  '@type': 'setDatabaseEncryptionKey',
+  new_encryption_key: await getDatabaseKey(),
+});
+// Remember that it is encrypted: from the next launch on, pass
+// database_encryption_key to startTdLib.
+```
+
+The same call with another key changes it, and `new_encryption_key: ''` removes it.
+
+Other storage parameters: `database_directory` and `files_directory` move the database and the files (a new directory is a fresh, logged-out database), and `use_message_database: false` keeps no chats or messages on disk between launches. See [`TdLibParameters`](./api-reference.md#authorization).
 
 ## Executing synchronous TDLib functions
 

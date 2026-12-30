@@ -19,7 +19,7 @@ export function NumbersStrip() {
     : { value: "MIT", label: "Boost-licensed TDLib" };
 
   const stats = [
-    { value: "69", label: "Wrapped methods" },
+    { value: "75", label: "Wrapped methods" },
     { value: "3", label: "Android ABIs prebuilt" },
     { value: "0", label: "Lines of cmake on your end" },
     releaseLabel,

@@ -333,14 +333,40 @@ public final class TdLibJson {
         }
     }
 
+    private static final Pattern BASE64 = Pattern.compile("[A-Za-z0-9+/]*={0,2}");
+    private static final Pattern BASE64_URL = Pattern.compile("[A-Za-z0-9_-]*={0,2}");
+
+    /**
+     * Decodes standard or URL-safe base64, padded or not. Returns null for
+     * anything else: android.util.Base64 skips characters outside the
+     * alphabet, so the text is checked first.
+     */
+    public static byte[] decodeBase64(String text) {
+        if (text == null) {
+            return null;
+        }
+        boolean urlSafe = BASE64_URL.matcher(text).matches();
+        if (!urlSafe && !BASE64.matcher(text).matches()) {
+            return null;
+        }
+        boolean padded = text.endsWith("=");
+        int data = text.length() - (text.endsWith("==") ? 2 : padded ? 1 : 0);
+        if ((padded && text.length() % 4 != 0) || data % 4 == 1) {
+            return null;
+        }
+        try {
+            return Base64.decode(text, urlSafe ? Base64.URL_SAFE : Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
     /**
      * Reads bytes as TDLib JSON writes them, a base64 string, or as an array of
      * numbers (-128..255), which Android accepted before. Writes an array of
      * numbers, as before; the output side is unchanged.
      */
     private static final class BytesAdapter extends TypeAdapter<byte[]> {
-        private static final Pattern BASE64 = Pattern.compile("[A-Za-z0-9+/]*={0,2}");
-        private static final Pattern BASE64_URL = Pattern.compile("[A-Za-z0-9_-]*={0,2}");
 
         @Override
         public void write(JsonWriter out, byte[] value) throws IOException {
@@ -364,22 +390,11 @@ public final class TdLibJson {
             }
             if (token == JsonToken.STRING) {
                 String path = in.getPath();
-                String text = in.nextString();
-                // android.util.Base64 skips characters outside the alphabet, so check first.
-                boolean urlSafe = BASE64_URL.matcher(text).matches();
-                if (!urlSafe && !BASE64.matcher(text).matches()) {
+                byte[] bytes = decodeBase64(in.nextString());
+                if (bytes == null) {
                     throw new InvalidRequestException("Invalid base64 in a bytes field at " + path);
                 }
-                boolean padded = text.endsWith("=");
-                int data = text.length() - (text.endsWith("==") ? 2 : padded ? 1 : 0);
-                if ((padded && text.length() % 4 != 0) || data % 4 == 1) {
-                    throw new InvalidRequestException("Invalid base64 in a bytes field at " + path);
-                }
-                try {
-                    return Base64.decode(text, urlSafe ? Base64.URL_SAFE : Base64.DEFAULT);
-                } catch (IllegalArgumentException e) {
-                    throw new InvalidRequestException("Invalid base64 in a bytes field at " + path);
-                }
+                return bytes;
             }
             if (token == JsonToken.BEGIN_ARRAY) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
